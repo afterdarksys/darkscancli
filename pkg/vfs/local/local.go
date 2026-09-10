@@ -19,7 +19,7 @@ func (l *LocalFS) Open(name string) (vfs.File, error) {
 }
 
 func (l *LocalFS) Stat(name string) (os.FileInfo, error) {
-	return os.Stat(name)
+	return os.Lstat(name)
 }
 
 func (l *LocalFS) Walk(root string, fn filepath.WalkFunc) error {

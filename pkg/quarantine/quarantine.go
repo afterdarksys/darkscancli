@@ -1,6 +1,7 @@
 package quarantine
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -51,9 +52,13 @@ func New(quarantineDir string) (*Manager, error) {
 // Quarantine moves a file to quarantine
 func (m *Manager) Quarantine(filePath string, threats []string, detectionInfo string) (*QuarantineEntry, error) {
 	// Check if file exists
-	info, err := os.Stat(filePath)
+	info, err := os.Lstat(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to stat file: %w", err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("only regular files can be quarantined")
 	}
 
 	// Calculate file hash
@@ -62,8 +67,12 @@ func (m *Manager) Quarantine(filePath string, threats []string, detectionInfo st
 		return nil, fmt.Errorf("failed to calculate hash: %w", err)
 	}
 
-	// Generate quarantine ID (timestamp + hash prefix)
-	id := fmt.Sprintf("%s_%s", time.Now().Format("20060102_150405"), hash[:8])
+	// Random entry IDs keep identical files quarantined in the same second distinct.
+	var nonce [4]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	id := fmt.Sprintf("%s_%s", time.Now().Format("20060102_150405"), hex.EncodeToString(nonce[:]))
 
 	entry := &QuarantineEntry{
 		ID:            id,
@@ -77,7 +86,7 @@ func (m *Manager) Quarantine(filePath string, threats []string, detectionInfo st
 
 	// Create quarantine subdirectory for this entry
 	entryDir := filepath.Join(m.quarantineDir, id)
-	if err := os.MkdirAll(entryDir, 0700); err != nil {
+	if err := os.Mkdir(entryDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create entry directory: %w", err)
 	}
 
@@ -85,6 +94,11 @@ func (m *Manager) Quarantine(filePath string, threats []string, detectionInfo st
 	quarantinedPath := filepath.Join(entryDir, "file.quarantined")
 	if err := copyFile(filePath, quarantinedPath); err != nil {
 		return nil, fmt.Errorf("failed to copy file to quarantine: %w", err)
+	}
+
+	copiedHash, err := calculateFileHash(quarantinedPath)
+	if err != nil || copiedHash != hash {
+		return nil, fmt.Errorf("quarantine copy verification failed; original retained")
 	}
 
 	// Make quarantined file read-only
@@ -98,6 +112,10 @@ func (m *Manager) Quarantine(filePath string, threats []string, detectionInfo st
 		return nil, fmt.Errorf("failed to save metadata: %w", err)
 	}
 
+	current, err := os.Lstat(filePath)
+	if err != nil || !os.SameFile(info, current) {
+		return nil, fmt.Errorf("source changed during quarantine; original retained")
+	}
 	// Delete original file
 	if err := os.Remove(filePath); err != nil {
 		return nil, fmt.Errorf("failed to remove original file: %w", err)
@@ -231,7 +249,7 @@ func copyFile(src, dst string) error {
 	}
 	defer sourceFile.Close()
 
-	destFile, err := os.Create(dst)
+	destFile, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}

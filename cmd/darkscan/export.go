@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/afterdarksys/darkscan/pkg/scanner"
@@ -32,15 +33,18 @@ type ScanReport struct {
 
 // ScanSummary provides aggregate statistics
 type ScanSummary struct {
-	TotalFiles    int    `xml:"TotalFiles" json:"total_files"`
-	InfectedFiles int    `xml:"InfectedFiles" json:"infected_files"`
-	CleanFiles    int    `xml:"CleanFiles" json:"clean_files"`
-	Errors        int    `xml:"Errors" json:"errors"`
-	ScanDuration  string `xml:"ScanDuration" json:"scan_duration"`
+	TotalFiles      int    `xml:"TotalFiles" json:"total_files"`
+	InfectedFiles   int    `xml:"InfectedFiles" json:"infected_files"`
+	AdvisoryFiles   int    `xml:"AdvisoryFiles" json:"advisory_files"`
+	IncompleteFiles int    `xml:"IncompleteFiles" json:"incomplete_files"`
+	CleanFiles      int    `xml:"CleanFiles" json:"clean_files"`
+	Errors          int    `xml:"Errors" json:"errors"`
+	ScanDuration    string `xml:"ScanDuration" json:"scan_duration"`
 }
 
 // ExportScanResult is a serialization-friendly version of ScanResult
 type ExportScanResult struct {
+	SHA256      string         `xml:"SHA256,omitempty" json:"sha256,omitempty"`
 	FilePath    string         `xml:"FilePath" json:"file_path" csv:"FilePath"`
 	Infected    bool           `xml:"Infected" json:"infected" csv:"Infected"`
 	Threats     []ExportThreat `xml:"Threats>Threat" json:"threats"`
@@ -95,9 +99,20 @@ func buildReport(results []*scanner.ScanResult, duration time.Duration) ScanRepo
 		Results:      make([]ExportScanResult, 0, len(results)),
 	}
 
+	type state struct{ infected, advisory, incomplete bool }
+	files := map[string]state{}
 	for _, r := range results {
+		if r == nil {
+			continue
+		}
+		st := files[r.FilePath]
+		st.infected = st.infected || r.Infected
+		st.advisory = st.advisory || len(r.Threats) > 0
+		st.incomplete = st.incomplete || r.Error != nil
+		files[r.FilePath] = st
 		exportResult := ExportScanResult{
 			FilePath:    r.FilePath,
+			SHA256:      r.SHA256,
 			Infected:    r.Infected,
 			ScanEngine:  r.ScanEngine,
 			Threats:     make([]ExportThreat, 0, len(r.Threats)),
@@ -120,14 +135,21 @@ func buildReport(results []*scanner.ScanResult, duration time.Duration) ScanRepo
 
 		report.Results = append(report.Results, exportResult)
 
-		if r.Infected {
+	}
+	for _, st := range files {
+		if st.incomplete {
+			report.Summary.IncompleteFiles++
+		}
+		if st.infected {
 			report.Summary.InfectedFiles++
-		} else if r.Error == nil {
+		} else if st.advisory {
+			report.Summary.AdvisoryFiles++
+		} else if !st.incomplete {
 			report.Summary.CleanFiles++
 		}
 	}
+	report.Summary.TotalFiles = len(files)
 
-	report.Summary.TotalFiles = len(results)
 	report.Summary.ScanDuration = duration.String()
 
 	return report
@@ -166,11 +188,11 @@ func exportCSV(output *os.File, report ScanReport) error {
 		}
 
 		record := []string{
-			result.FilePath,
+			csvSafe(result.FilePath),
 			infected,
-			result.ScanEngine,
-			threatNames,
-			result.Error,
+			csvSafe(result.ScanEngine),
+			csvSafe(threatNames),
+			csvSafe(result.Error),
 		}
 
 		if err := writer.Write(record); err != nil {
@@ -178,7 +200,8 @@ func exportCSV(output *os.File, report ScanReport) error {
 		}
 	}
 
-	return nil
+	writer.Flush()
+	return writer.Error()
 }
 
 func exportXML(output *os.File, report ScanReport) error {
@@ -191,4 +214,20 @@ func exportXML(output *os.File, report ScanReport) error {
 	}
 
 	return encoder.Encode(report)
+}
+
+// Spreadsheet programs may execute cells beginning with formula metacharacters.
+func csvSafe(s string) string {
+	trimmed := strings.TrimLeft(s, " ")
+	if trimmed != "" && strings.ContainsAny(trimmed[:1], "=+-@\t\r\n") {
+		return "'" + s
+	}
+	return s
+}
+func severityRank(s string) int {
+	s = strings.ToLower(s)
+	if s == "suspicious" {
+		return 2
+	}
+	return severityRanks[s]
 }

@@ -13,7 +13,7 @@ func IsSystemDirectory(path string) bool {
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		systemPaths := []string{"/proc", "/sys", "/dev", "/run"}
 		for _, sp := range systemPaths {
-			if strings.HasPrefix(path, sp) {
+			if path == sp || strings.HasPrefix(path, sp+string(filepath.Separator)) {
 				return true
 			}
 		}

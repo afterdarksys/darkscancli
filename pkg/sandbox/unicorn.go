@@ -154,3 +154,6 @@ func (s *UnicornSandbox) ScanReader(ctx context.Context, r io.Reader, name strin
 		ScanEngine: s.Name(),
 	}, nil
 }
+
+// Available reports whether this build includes the native Unicorn engine.
+func Available() bool { return true }

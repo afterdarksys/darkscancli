@@ -5,21 +5,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
-	"io"
-	"log"
-	"os"
-	"path/filepath"
-	"runtime"
-	"sync"
-
 	"github.com/afterdarksys/darkscan/pkg/archive"
 	"github.com/afterdarksys/darkscan/pkg/fsutil"
 	"github.com/afterdarksys/darkscan/pkg/vfs"
 	"github.com/afterdarksys/darkscan/pkg/worker"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
 )
 
 type ScanResult struct {
+	SHA256     string `json:"sha256,omitempty"`
 	FilePath   string
 	Infected   bool
 	Threats    []Threat
@@ -50,35 +50,25 @@ type Engine interface {
 	Close() error
 }
 
-// ScanReaderToTemp is a helper for engines that do not natively support stream scanning.
-// It writes the reader to a temporary file, calls the provided scanFn, and cleans up.
-func ScanReaderToTemp(ctx context.Context, r io.Reader, name string, scanFn func(ctx context.Context, path string) (*ScanResult, error)) (*ScanResult, error) {
-	tmpFile, err := os.CreateTemp("", "darkscan-helper-*")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temp file: %w", err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := io.Copy(tmpFile, r); err != nil {
-		tmpFile.Close()
-		return nil, fmt.Errorf("failed to write to temp file: %w", err)
-	}
-	tmpFile.Close()
-
-	res, err := scanFn(ctx, tmpFile.Name())
-	if res != nil {
-		res.FilePath = name
-	}
-	return res, err
+// Limits apply to each top-level file and its complete archive tree.
+type Limits struct {
+	MaxFileBytes    int64
+	MaxArchiveBytes int64
+	MaxArchiveFiles int
+	MaxArchiveDepth int
+	Workers         int
 }
+
+func DefaultLimits() Limits { return Limits{100 << 20, 500 << 20, 10000, 5, 4} }
 
 type Scanner struct {
 	engines          []Engine
 	middlewares      []Middleware
 	mu               sync.RWMutex
 	archiveManager   *archive.Manager
-	passwordCallback func(path string) (string, error)
+	passwordCallback func(string) (string, error)
 	threatIntel      ThreatIntelFunc
+	limits           Limits
 	FS               vfs.FileSystem
 }
 
@@ -86,207 +76,368 @@ func New() *Scanner {
 	am := archive.NewManager()
 	am.Register(&archive.ZipExtractor{})
 	am.Register(&archive.TarExtractor{})
+	return &Scanner{archiveManager: am, limits: DefaultLimits()}
+}
 
-	return &Scanner{
-		engines:        make([]Engine, 0),
-		archiveManager: am,
-		FS:             nil, // By default initialized later or injected
+// Configure before starting scans. In-flight scans use immutable snapshots.
+func (s *Scanner) SetLimits(l Limits) error {
+	if l.MaxFileBytes < 1 || l.MaxFileBytes > 1<<40 || l.MaxArchiveBytes < 1 || l.MaxArchiveBytes > 1<<40 || l.MaxArchiveFiles < 1 || l.MaxArchiveDepth < 0 || l.MaxArchiveDepth > 100 || l.Workers < 1 || l.Workers > 128 {
+		return fmt.Errorf("invalid scan limits")
 	}
-}
-
-func (s *Scanner) SetVFS(fs vfs.FileSystem) {
-	s.FS = fs
-}
-
-// WithVFS returns a shallow copy of the Scanner bound to a specific VFS instance.
-// This allows thread-safe concurrent scans across different virtual filesystems
-// without duplicating the heavy scanning engines in memory.
-func (s *Scanner) WithVFS(fs vfs.FileSystem) *Scanner {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return &Scanner{
-		engines:          s.engines,
-		middlewares:      s.middlewares,
-		archiveManager:   s.archiveManager,
-		passwordCallback: s.passwordCallback,
-		threatIntel:      s.threatIntel,
-		FS:               fs,
-	}
-}
-
-func (s *Scanner) RegisterEngine(engine Engine) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.engines = append(s.engines, engine)
+	s.limits = l
+	return nil
 }
-
+func (s *Scanner) SetVFS(fs vfs.FileSystem) { s.mu.Lock(); defer s.mu.Unlock(); s.FS = fs }
+func (s *Scanner) snapshot() *Scanner {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return &Scanner{engines: append([]Engine(nil), s.engines...), middlewares: append([]Middleware(nil), s.middlewares...), archiveManager: s.archiveManager, passwordCallback: s.passwordCallback, threatIntel: s.threatIntel, limits: s.limits, FS: s.FS}
+}
+func (s *Scanner) WithVFS(fs vfs.FileSystem) *Scanner { c := s.snapshot(); c.FS = fs; return c }
+func (s *Scanner) RegisterEngine(e Engine) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.engines = append(s.engines, e)
+}
 func (s *Scanner) RegisterMiddleware(m Middleware) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.middlewares = append(s.middlewares, m)
 }
-
-func (s *Scanner) SetPasswordCallback(cb func(path string) (string, error)) {
+func (s *Scanner) SetPasswordCallback(cb func(string) (string, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.passwordCallback = cb
 }
-
-// SetThreatIntelEnricher installs an optional callback that enriches infected
-// results with external threat intelligence. Enrichment is best-effort: errors
-// are logged and never fail a scan.
 func (s *Scanner) SetThreatIntelEnricher(fn ThreatIntelFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.threatIntel = fn
 }
 
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+// CopyBounded checks cancellation between reads and rejects oversized input.
+func CopyBounded(ctx context.Context, w io.Writer, r io.Reader, limit int64) (int64, error) {
+	if limit < 1 || limit > 1<<40 {
+		return 0, fmt.Errorf("invalid byte limit")
+	}
+	n, err := io.Copy(w, io.LimitReader(contextReader{ctx, r}, limit+1))
+	if err != nil {
+		return n, err
+	}
+	if n > limit {
+		return n, fmt.Errorf("input exceeds %d byte limit", limit)
+	}
+	return n, nil
+}
+func spool(ctx context.Context, r io.Reader, name string, limit int64) (string, error) {
+	ext := filepath.Ext(filepath.Base(name))
+	if len(ext) > 16 {
+		ext = ""
+	}
+	f, err := os.CreateTemp("", "darkscan-stream-*"+ext)
+	if err != nil {
+		return "", err
+	}
+	_, err = CopyBounded(ctx, f, r, limit)
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+func ScanReaderToTemp(ctx context.Context, r io.Reader, name string, fn func(context.Context, string) (*ScanResult, error)) (*ScanResult, error) {
+	path, err := spool(ctx, r, name, DefaultLimits().MaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(path)
+	res, err := fn(ctx, path)
+	if res != nil {
+		res.FilePath = name
+	}
+	return res, err
+}
 func (s *Scanner) acquireLocalFile(ctx context.Context, path string) (string, func(), error) {
 	if s.FS == nil {
 		return path, func() {}, nil
 	}
-
 	f, err := s.FS.Open(path)
 	if err != nil {
 		return "", nil, err
 	}
 	defer f.Close()
-
-	if nameF, ok := f.(interface{ Name() string }); ok {
-		return nameF.Name(), func() {}, nil
+	// Only an actual OS file is a usable local path; remote Name() is not one.
+	if f, ok := f.(*os.File); ok {
+		return f.Name(), func() {}, nil
 	}
-
-	tmp, err := os.CreateTemp("", "darkscan-vfs-*")
+	tmp, err := spool(ctx, f, path, s.limits.MaxFileBytes)
 	if err != nil {
 		return "", nil, err
 	}
-	if _, err := io.Copy(tmp, f); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return "", nil, err
-	}
-	tmp.Close()
-	return tmp.Name(), func() { os.Remove(tmp.Name()) }, nil
+	return tmp, func() { os.Remove(tmp) }, nil
 }
-
+func errorResult(path, engine string, err error) *ScanResult {
+	return &ScanResult{FilePath: path, ScanEngine: engine, Error: err}
+}
 func (s *Scanner) ScanFile(ctx context.Context, path string) ([]*ScanResult, error) {
+	return s.snapshot().scanTarget(ctx, path)
+}
+func (s *Scanner) scanTarget(ctx context.Context, path string) ([]*ScanResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(s.engines) == 0 {
+		return nil, fmt.Errorf("no scan engines registered")
+	}
 	var info os.FileInfo
 	var err error
 	if s.FS != nil {
 		info, err = s.FS.Stat(path)
 	} else {
-		info, err = os.Stat(path)
+		info, err = os.Lstat(path)
 	}
-
 	if err != nil {
-		return nil, fmt.Errorf("failed to stat file: %w", err)
+		return nil, err
 	}
-
-	if info.IsDir() {
-		return nil, fmt.Errorf("path is a directory")
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
 	}
-
-	return s.scanSingleTargetAndExtract(ctx, path)
+	if info.Size() > s.limits.MaxFileBytes {
+		return []*ScanResult{errorResult(path, "Scanner", fmt.Errorf("file exceeds %d byte limit", s.limits.MaxFileBytes))}, nil
+	}
+	local, cleanup, err := s.acquireLocalFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	budget := &treeBudget{bytes: s.limits.MaxArchiveBytes, files: s.limits.MaxArchiveFiles}
+	results, err := s.scanLocal(ctx, local, path, 0, budget)
+	// Extended attributes are separate streams; they receive the same file-size limit.
+	if err == nil {
+		var attrs []string
+		if s.FS != nil {
+			attrs, _ = s.FS.ListXattrs(path)
+		} else {
+			attrs, _ = fsutil.ListXattrs(path)
+		}
+		for _, attr := range attrs {
+			if err := ctx.Err(); err != nil {
+				return results, err
+			}
+			var val []byte
+			var xerr error
+			if s.FS != nil {
+				val, xerr = s.FS.GetXattr(path, attr)
+			} else {
+				val, xerr = fsutil.GetXattr(path, attr)
+			}
+			if xerr != nil {
+				results = append(results, errorResult(path+"@"+attr, "Scanner", xerr))
+				continue
+			}
+			if len(val) > 0 {
+				// Share the archive budget with attribute streams.
+				if int64(len(val)) > budget.bytes || budget.files <= 0 {
+					results = append(results, errorResult(path+"@"+attr, "Scanner", fmt.Errorf("attribute budget exceeded")))
+					break
+				}
+				budget.bytes -= int64(len(val))
+				budget.files--
+				tmp, e := spool(ctx, bytes.NewReader(val), path+"@"+attr, s.limits.MaxFileBytes)
+				if e != nil {
+					results = append(results, errorResult(path+"@"+attr, "Scanner", e))
+					continue
+				}
+				more, e := s.scanLocal(ctx, tmp, path+"@"+attr, 0, budget)
+				os.Remove(tmp)
+				results = append(results, more...)
+				if e != nil {
+					return results, e
+				}
+			}
+		}
+	}
+	return results, err
 }
 
-func (s *Scanner) scanSingleTargetAndExtract(ctx context.Context, path string) ([]*ScanResult, error) {
-	// Apply PreScan middlewares
-	s.mu.RLock()
-	var preRes []*ScanResult
-	var skip bool
+type treeBudget struct {
+	bytes int64
+	files int
+}
+
+func (s *Scanner) scanLocal(ctx context.Context, local, report string, depth int, budget *treeBudget) ([]*ScanResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for _, m := range s.middlewares {
-		res, err := m.PreScan(ctx, path)
+		res, err := m.PreScan(ctx, report)
 		if err != nil {
-			s.mu.RUnlock()
 			return nil, err
 		}
 		if res != nil {
-			preRes = res
-			skip = true
-			break
+			return res, nil
 		}
 	}
-	s.mu.RUnlock()
-
-	if skip {
-		return preRes, nil
-	}
-
 	var results []*ScanResult
-
-	localPath, cleanup, err := s.acquireLocalFile(ctx, path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to acquire VFS file locally: %w", err)
-	}
-	defer cleanup()
-
-	opts := archive.ExtractOptions{
-		InMemory:         true,
-		MaxMemoryMB:      50,
-		MaxFileSizeMB:    500,
-		PasswordCallback: s.passwordCallback,
-	}
-
-	extracted, extErr := s.archiveManager.Extract(ctx, localPath, opts)
-	if extErr == nil && len(extracted) > 0 {
-		for _, ex := range extracted {
-			if ex.IsMem {
-				memReader := bytes.NewReader(ex.Content)
-				res, _ := s.ScanReader(ctx, memReader, path+"->"+ex.Name)
-				results = append(results, res...)
-			} else {
-				res, _ := s.scanSingleTargetAndExtract(ctx, ex.Path)
-				os.Remove(ex.Path)
-				for _, r := range res {
-					r.FilePath = path + "->" + ex.Name
-					results = append(results, r)
-				}
-			}
+	// Scan the container itself as well as its contents (Office macros, polyglots).
+	for _, engine := range s.engines {
+		if err := ctx.Err(); err != nil {
+			return results, err
 		}
-	} else {
-		for _, engine := range s.engines {
-			res, err := engine.Scan(ctx, localPath)
-			if err == nil && res != nil {
-				res.FilePath = path // Maintain original VFS path for reports
-				results = append(results, res)
-			}
+		res, err := engine.Scan(ctx, local)
+		if res == nil && err == nil {
+			err = fmt.Errorf("engine returned no result")
 		}
-
-		// Threat-intelligence enrichment for infected files only. Best-effort:
-		// any error is logged and never fails the scan.
-		s.enrichInfected(ctx, path, localPath, results)
-
-		var xattrs []string
-		var xerr error
-		if s.FS != nil {
-			xattrs, xerr = s.FS.ListXattrs(path)
+		if res != nil {
+			res.FilePath = report
+			if err != nil {
+				res.Error = err
+			}
+			results = append(results, res)
 		} else {
-			xattrs, xerr = fsutil.ListXattrs(path)
+			results = append(results, errorResult(report, engine.Name(), err))
 		}
-
-		if xerr == nil && len(xattrs) > 0 {
-			for _, attr := range xattrs {
-				var val []byte
-				if s.FS != nil {
-					val, err = s.FS.GetXattr(path, attr)
-				} else {
-					val, err = fsutil.GetXattr(path, attr)
+	}
+	s.enrichInfected(ctx, report, local, results)
+	supported := (&archive.ZipExtractor{}).CanHandle(local) || (&archive.TarExtractor{}).CanHandle(local)
+	if supported {
+		if depth >= s.limits.MaxArchiveDepth || budget.bytes <= 0 || budget.files <= 0 {
+			results = append(results, errorResult(report, "Archive", fmt.Errorf("archive depth or expansion budget exceeded")))
+		} else {
+			files, err := s.archiveManager.Extract(ctx, local, archive.ExtractOptions{MaxFileSizeMB: (s.limits.MaxFileBytes + (1 << 20) - 1) >> 20, MaxTotalBytes: budget.bytes, MaxFiles: budget.files, PasswordCallback: s.passwordCallback})
+			defer archive.Cleanup(files)
+			for _, f := range files {
+				budget.bytes -= f.Size
+				budget.files--
+			}
+			if err != nil {
+				results = append(results, errorResult(report, "Archive", err))
+			}
+			for _, f := range files {
+				if f.Size > s.limits.MaxFileBytes {
+					results = append(results, errorResult(report+"->"+f.Name, "Scanner", fmt.Errorf("member exceeds file size limit")))
+					continue
 				}
-				if err == nil && len(val) > 0 {
-					memReader := bytes.NewReader(val)
-					res, _ := s.ScanReader(ctx, memReader, path+"@"+attr)
-					results = append(results, res...)
+				more, e := s.scanLocal(ctx, f.Path, report+"->"+f.Name, depth+1, budget)
+				results = append(results, more...)
+				if e != nil {
+					if ctx.Err() != nil {
+						return results, ctx.Err()
+					}
+					results = append(results, errorResult(report+"->"+f.Name, "Scanner", e))
 				}
 			}
 		}
 	}
-
-	// Apply PostScan middlewares
-	s.mu.RLock()
 	for _, m := range s.middlewares {
-		if err := m.PostScan(ctx, path, results); err != nil {
-			log.Printf("PostScan middleware error for %s: %v", path, err)
+		if err := m.PostScan(ctx, report, results); err != nil {
+			results = append(results, errorResult(report, "Middleware", err))
 		}
 	}
-	s.mu.RUnlock()
+	return results, ctx.Err()
+}
+func (s *Scanner) ScanReader(ctx context.Context, r io.Reader, name string) ([]*ScanResult, error) {
+	s = s.snapshot()
+	if len(s.engines) == 0 {
+		return nil, fmt.Errorf("no scan engines registered")
+	}
+	tmp, err := spool(ctx, r, name, s.limits.MaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp)
+	return s.scanLocal(ctx, tmp, name, 0, &treeBudget{s.limits.MaxArchiveBytes, s.limits.MaxArchiveFiles})
+}
+func (s *Scanner) ScanDirectory(ctx context.Context, path string, recursive bool) ([]*ScanResult, error) {
+	s = s.snapshot()
+	if len(s.engines) == 0 {
+		return nil, fmt.Errorf("no scan engines registered")
+	}
+	pool := worker.NewPool(s.limits.Workers, func(ctx context.Context, p string) (interface{}, error) { return s.scanTarget(ctx, p) })
+	pool.Start(ctx)
+	walkDone := make(chan error, 1)
+	go func() {
+		fn := func(p string, info os.FileInfo, err error) error {
+			if e := ctx.Err(); e != nil {
+				return e
+			}
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if !recursive && p != path {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			return pool.SubmitContext(ctx, worker.Job{Path: p})
+		}
+		var err error
+		if s.FS != nil {
+			err = s.FS.Walk(path, fn)
+		} else {
+			err = fsutil.Walk(path, fn)
+		}
+		walkDone <- err
+		pool.Wait()
+	}()
+	var results []*ScanResult
+	for res := range pool.Results() {
+		if v, ok := res.Value.([]*ScanResult); ok {
+			results = append(results, v...)
+		}
+		if res.Err != nil {
+			results = append(results, errorResult(res.Path, "Scanner", res.Err))
+		}
+	}
+	err := <-walkDone
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return results, err
+}
+func (s *Scanner) UpdateEngines(ctx context.Context) error {
+	s = s.snapshot()
+	for _, e := range s.engines {
+		if err := e.Update(ctx); err != nil {
+			return fmt.Errorf("%s: %w", e.Name(), err)
+		}
+	}
+	return nil
+}
 
-	return results, nil
+// Close must be called after all scans and shared WithVFS copies finish.
+func (s *Scanner) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for _, e := range s.engines {
+		if err := e.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // enrichInfected attaches threat-intelligence data to infected results using
@@ -341,186 +492,4 @@ func sha256File(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func (s *Scanner) ScanDirectory(ctx context.Context, path string, recursive bool) ([]*ScanResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if len(s.engines) == 0 {
-		return nil, fmt.Errorf("no scan engines registered")
-	}
-
-	var results []*ScanResult
-	var resMu sync.Mutex
-
-	numWorkers := runtime.NumCPU() * 2
-	pool := worker.NewPool(numWorkers, func(ctx context.Context, p string) (interface{}, error) {
-		return s.scanSingleTargetAndExtract(ctx, p)
-	})
-
-	pool.Start(ctx)
-
-	go func() {
-		walkFn := func(p string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-
-			if info.IsDir() {
-				if !recursive && p != path {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-
-			pool.Submit(worker.Job{Path: p, Priority: 1})
-			return nil
-		}
-
-		if s.FS != nil {
-			_ = s.FS.Walk(path, walkFn)
-		} else {
-			_ = fsutil.Walk(path, walkFn)
-		}
-		pool.Wait()
-	}()
-
-	for res := range pool.Results() {
-		if res.Err != nil {
-			continue
-		}
-		if scanResults, ok := res.Value.([]*ScanResult); ok {
-			resMu.Lock()
-			results = append(results, scanResults...)
-			resMu.Unlock()
-		}
-	}
-	return results, nil
-}
-
-func (s *Scanner) scanFileInternal(ctx context.Context, path string) ([]*ScanResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	results := make([]*ScanResult, 0, len(s.engines))
-	for _, engine := range s.engines {
-		select {
-		case <-ctx.Done():
-			return results, ctx.Err()
-		default:
-			result, err := engine.Scan(ctx, path)
-			if err != nil {
-				results = append(results, &ScanResult{
-					FilePath:   path,
-					ScanEngine: engine.Name(),
-					Error:      err,
-				})
-				continue
-			}
-			results = append(results, result)
-		}
-	}
-	return results, nil
-}
-
-func (s *Scanner) ScanReader(ctx context.Context, r io.Reader, name string) ([]*ScanResult, error) {
-	// Apply PreScan middlewares
-	s.mu.RLock()
-	var preRes []*ScanResult
-	var skip bool
-	for _, m := range s.middlewares {
-		res, err := m.PreScan(ctx, name)
-		if err != nil {
-			s.mu.RUnlock()
-			return nil, err
-		}
-		if res != nil {
-			preRes = res
-			skip = true
-			break
-		}
-	}
-	s.mu.RUnlock()
-
-	if skip {
-		return preRes, nil
-	}
-
-	// Read into memory to support multiple engines reading the stream
-	buf, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read stream into memory: %w", err)
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	results := make([]*ScanResult, 0, len(s.engines))
-	for _, engine := range s.engines {
-		select {
-		case <-ctx.Done():
-			return results, ctx.Err()
-		default:
-			// Create a new reader from the buffer for each engine
-			engineReader := bytes.NewReader(buf)
-			result, err := engine.ScanReader(ctx, engineReader, name)
-			if err != nil {
-				results = append(results, &ScanResult{
-					FilePath:   name,
-					ScanEngine: engine.Name(),
-					Error:      err,
-				})
-				continue
-			}
-			if result != nil {
-				results = append(results, result)
-			}
-		}
-	}
-
-	// Apply PostScan middlewares
-	for _, m := range s.middlewares {
-		if err := m.PostScan(ctx, name, results); err != nil {
-			log.Printf("PostScan middleware error for %s: %v", name, err)
-		}
-	}
-
-	return results, nil
-}
-
-func (s *Scanner) UpdateEngines(ctx context.Context) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var errs []error
-	for _, engine := range s.engines {
-		if err := engine.Update(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", engine.Name(), err))
-		}
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("errors updating engines: %v", errs)
-	}
-
-	return nil
-}
-
-func (s *Scanner) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var errs []error
-	for _, engine := range s.engines {
-		if err := engine.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", engine.Name(), err))
-		}
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("errors closing engines: %v", errs)
-	}
-
-	return nil
 }

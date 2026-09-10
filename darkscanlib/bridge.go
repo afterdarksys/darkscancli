@@ -8,6 +8,7 @@ import "C"
 import (
 	"context"
 	"encoding/json"
+	"github.com/afterdarksys/darkscan/pkg/builtin"
 	"sync"
 	"unsafe"
 
@@ -27,6 +28,7 @@ func DarkScan_New() C.uint64_t {
 	defer mu.Unlock()
 
 	s := scanner.New()
+	s.RegisterEngine(builtin.New())
 
 	// Default to registering heuristics for the library
 	s.RegisterEngine(heuristics.New())

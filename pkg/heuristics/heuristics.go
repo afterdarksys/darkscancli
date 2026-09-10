@@ -65,7 +65,7 @@ func (e *Engine) Scan(ctx context.Context, path string) (*scanner.ScanResult, er
 	var threats []scanner.Threat
 
 	if score >= 60 {
-		infected = true
+		// Static behavior scores warrant review, not automatic quarantine.
 		threat.Severity = "High"
 		threats = append(threats, threat)
 	} else if score >= 30 {

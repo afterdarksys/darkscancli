@@ -1,3 +1,5 @@
+//go:build cgo
+
 package network
 
 import (
@@ -8,28 +10,6 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/pcap"
 )
-
-// CaptureOptions defines the configuration for a network capture session.
-type CaptureOptions struct {
-	Interface   string
-	Promiscuous bool
-	SnapshotLen int32
-	Timeout     time.Duration
-	BPFFilter   string
-}
-
-// PacketCapturer provides an OS-agnostic interface for capturing traffic.
-type PacketCapturer interface {
-	Start(ctx context.Context) (<-chan gopacket.Packet, error)
-	Stop() error
-	Stats() (CaptureStats, error)
-}
-
-// CaptureStats holds metrics about the capture session.
-type CaptureStats struct {
-	PacketsReceived int
-	PacketsDropped  int
-}
 
 // PCAPCapturer implements PacketCapturer using libpcap.
 type PCAPCapturer struct {

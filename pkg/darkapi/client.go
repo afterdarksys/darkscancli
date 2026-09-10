@@ -143,6 +143,9 @@ func NewClient(cfg config.DarkAPIConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("darkapi: invalid base url: %w", err)
 	}
+	if u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("darkapi: base URL must have a host and no credentials, query, or fragment")
+	}
 	if u.Scheme != "https" {
 		host := u.Hostname()
 		if !(u.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")) {
@@ -151,7 +154,7 @@ func NewClient(cfg config.DarkAPIConfig) (*Client, error) {
 	}
 
 	return &Client{
-		httpClient: &http.Client{Timeout: requestTimeout},
+		httpClient: &http.Client{Timeout: requestTimeout, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }},
 		baseURL:    base,
 		apiKey:     cfg.APIKey,
 		userAgent:  "darkscan/" + Version,
@@ -203,7 +206,14 @@ func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte,
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseAPIError(resp, data)
+		apiErr := parseAPIError(resp, data)
+		if e, ok := apiErr.(*APIError); ok {
+			e.Message = strings.ReplaceAll(e.Message, c.apiKey, "[redacted]")
+		}
+		return nil, apiErr
+	}
+	if !json.Valid(data) {
+		return nil, errors.New("darkapi: invalid JSON response")
 	}
 	return data, nil
 }

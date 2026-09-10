@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/afterdarksys/darkscan/pkg/builtin"
 	"log"
 	"os"
 	"os/signal"
@@ -102,6 +103,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Initialize the engine once
 	s := scanner.New()
+	s.RegisterEngine(builtin.New())
 
 	// Document
 	docEngine := document.New()
@@ -180,7 +182,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	defer heuristicsEngine.Close()
 
 	// Sandbox
-	if cfg.Sandbox.Enabled {
+	if cfg.Sandbox.Enabled && sandbox.Available() {
 		sandboxEngine := sandbox.New()
 		s.RegisterEngine(sandboxEngine)
 		defer sandboxEngine.Close()

@@ -27,3 +27,6 @@ func (s *UnicornSandbox) Scan(_ context.Context, _ string) (*scanner.ScanResult,
 func (s *UnicornSandbox) ScanReader(_ context.Context, _ io.Reader, _ string) (*scanner.ScanResult, error) {
 	return nil, errors.New("Unicorn sandbox requires CGO (not available in this build)")
 }
+
+// Available reports whether this build includes the native Unicorn engine.
+func Available() bool { return false }

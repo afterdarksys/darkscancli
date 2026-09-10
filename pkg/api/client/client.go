@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,6 +32,7 @@ type authTransport struct {
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
 	if t.token != "" {
 		req.Header.Set("Authorization", "Bearer "+t.token)
 	}
@@ -69,8 +71,9 @@ func NewClient(configDaemonURL string, unixSocket string, authToken string, requ
 			return nil, fmt.Errorf("daemon endpoint must not contain credentials")
 		}
 		httpClient := &http.Client{
-			Transport: &authTransport{token: authToken},
-			Timeout:   requestTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+			Transport:     &authTransport{token: authToken},
+			Timeout:       requestTimeout,
 		}
 		if checkHealth(configDaemonURL, authToken, connectTimeout) {
 			return &Client{
@@ -94,12 +97,15 @@ func NewClient(configDaemonURL string, unixSocket string, authToken string, requ
 		}
 
 		unixClient := &http.Client{
-			Transport: &authTransport{transport: transport, token: authToken},
-			Timeout:   requestTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+			Transport:     &authTransport{transport: transport, token: authToken},
+			Timeout:       requestTimeout,
 		}
 
 		// Use http://localhost as a dummy host since transport overwrites it anyway
-		if checkHealth("http://localhost", authToken, connectTimeout) {
+		healthClient := *unixClient
+		healthClient.Timeout = connectTimeout
+		if checkHealthWithClient(&healthClient, "http://localhost") {
 			return &Client{
 				baseURL:    "http://localhost",
 				httpClient: unixClient,
@@ -113,9 +119,14 @@ func NewClient(configDaemonURL string, unixSocket string, authToken string, requ
 
 func checkHealth(url string, token string, timeout time.Duration) bool {
 	httpClient := &http.Client{
-		Transport: &authTransport{token: token},
-		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     &authTransport{token: token},
+		Timeout:       timeout,
 	}
+	return checkHealthWithClient(httpClient, url)
+}
+
+func checkHealthWithClient(httpClient *http.Client, url string) bool {
 	resp, err := httpClient.Get(url + "/ping")
 	if err != nil {
 		return false
@@ -163,8 +174,18 @@ func (c *Client) ScanStream(path string) ([]*scanner.ScanResult, error) {
 }
 
 func (c *Client) parseResponse(resp *http.Response) ([]*scanner.ScanResult, error) {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("daemon returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 16<<20 {
+		return nil, fmt.Errorf("daemon response exceeds 16 MiB")
+	}
 	var scanResp server.ScanResponse
-	if err := json.NewDecoder(resp.Body).Decode(&scanResp); err != nil {
+	if err := json.Unmarshal(data, &scanResp); err != nil {
 		return nil, fmt.Errorf("failed to decode daemon response: %w", err)
 	}
 

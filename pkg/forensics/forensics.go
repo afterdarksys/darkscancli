@@ -102,6 +102,10 @@ func (a *Analyzer) Analyze(path string) (*FileFeatures, error) {
 	}
 
 	mw.Write(buf)
+	// Analysis is sampled, but identity hashes must cover the complete file.
+	if _, err := io.Copy(mw, f); err != nil {
+		return nil, err
+	}
 	feats.MD5 = hex.EncodeToString(hMd5.Sum(nil))
 	feats.SHA1 = hex.EncodeToString(hSha1.Sum(nil))
 	feats.SHA256 = hex.EncodeToString(hSha256.Sum(nil))

@@ -82,3 +82,13 @@ func (p *Pool) Wait() {
 	p.wg.Wait()
 	close(p.results)
 }
+
+// SubmitContext unblocks producers when workers stop on cancellation.
+func (p *Pool) SubmitContext(ctx context.Context, job Job) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case p.jobs <- job:
+		return nil
+	}
+}

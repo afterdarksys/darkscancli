@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,6 +15,7 @@ import (
 	"github.com/afterdarksys/darkscan/pkg/api/client"
 	"golang.org/x/term"
 
+	"github.com/afterdarksys/darkscan/pkg/builtin"
 	"github.com/afterdarksys/darkscan/pkg/capa"
 	"github.com/afterdarksys/darkscan/pkg/clamav"
 	"github.com/afterdarksys/darkscan/pkg/config"
@@ -36,6 +38,13 @@ import (
 )
 
 var (
+	offline          bool
+	standalone       bool
+	cloudHashes      bool
+	builtinEnabled   bool
+	signaturePath    string
+	failOn           string
+	cloudMaxRequests int
 	configPath       string
 	licensePath      string
 	outputFormat     string
@@ -61,7 +70,9 @@ var rootCmd = &cobra.Command{
 	Short: "DarkScan - Multi-engine malware scanner",
 	Long: `DarkScan is an open-source CLI malware scanner that integrates multiple
 detection engines including ClamAV, YARA, CAPA, and Viper framework.`,
-	Version: "1.0.0",
+	Version:       "1.0.0",
+	SilenceUsage:  true,
+	SilenceErrors: true,
 }
 
 var scanCmd = &cobra.Command{
@@ -118,6 +129,13 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&outputFile, "output-file", "", "Output file for export formats (default: stdout)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 
+	scanCmd.Flags().BoolVar(&offline, "offline", false, "Run locally with no daemon, cloud, or remote VFS access")
+	scanCmd.Flags().BoolVar(&standalone, "standalone", false, "Run engines in this process, bypassing the daemon")
+	scanCmd.Flags().BoolVar(&builtinEnabled, "builtin", true, "Enable portable offline signatures and advisory checks")
+	scanCmd.Flags().StringVar(&signaturePath, "signatures", "", "Local SHA-256 signature JSON file (implies standalone)")
+	scanCmd.Flags().BoolVar(&cloudHashes, "cloud-hashes", false, "Look up every scanned file SHA-256 in DarkAPI (implies standalone)")
+	scanCmd.Flags().IntVar(&cloudMaxRequests, "cloud-max-requests", 1000, "Maximum DarkAPI hash requests per scan")
+	scanCmd.Flags().StringVar(&failOn, "fail-on", "none", "Exit 2 for findings at this severity: low, medium, high, critical; none disables")
 	scanCmd.Flags().StringVarP(&scanProfile, "profile", "p", "", "Use a scan profile (quick, thorough, forensic, safe, or custom)")
 	scanCmd.Flags().BoolVarP(&recursive, "recursive", "r", true, "Scan directories recursively")
 	scanCmd.Flags().BoolVar(&enableClamAV, "clamav", true, "Enable ClamAV engine")
@@ -160,20 +178,39 @@ func init() {
 func main() {
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		var outcome *scanOutcomeError
+		if errors.As(err, &outcome) {
+			os.Exit(outcome.code)
+		}
 		os.Exit(1)
 	}
 }
 
 func runScan(cmd *cobra.Command, args []string) error {
 	path := args[0]
+	if _, ok := severityRanks[failOn]; !ok && failOn != "none" {
+		return fmt.Errorf("invalid --fail-on severity")
+	}
+	if outputFormat != "text" && outputFormat != "json" && outputFormat != "csv" && outputFormat != "xml" {
+		return fmt.Errorf("invalid output format")
+	}
+	if offline && cloudHashes {
+		return fmt.Errorf("--offline and --cloud-hashes are mutually exclusive")
+	}
+	if offline && (strings.HasPrefix(path, "s3://") || strings.HasPrefix(path, "nfs://")) {
+		return fmt.Errorf("remote paths are unavailable in offline mode")
+	}
+	if cloudMaxRequests < 1 {
+		return fmt.Errorf("--cloud-max-requests must be positive")
+	}
 
 	// Load potential license file
 	if err := license.Load(licensePath); err != nil {
 		if verbose {
-			fmt.Printf("Warning: Could not load license (%v). Advanced capabilities will be restricted.\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: Could not load license (%v). Advanced capabilities will be restricted.\n", err)
 		}
 	} else if verbose {
-		fmt.Printf("Commercial license loaded (Customer: %s)\n", license.GetActive().Customer)
+		fmt.Fprintf(os.Stderr, "Commercial license loaded (Customer: %s)\n", license.GetActive().Customer)
 	}
 
 	// Load profile if specified
@@ -221,14 +258,25 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 
 		if verbose {
-			fmt.Printf("Using profile: %s\n", profile.Name)
+			fmt.Fprintf(os.Stderr, "Using profile: %s\n", profile.Name)
 		}
 	}
 
-	cfg, err := loadConfig()
+	cfg, err := config.Load(configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
+	if offline {
+		cfg.DarkAPI.Enabled = false
+		cfg.FileHashes.Enabled = false
+	}
+	if cloudHashes {
+		cfg.DarkAPI.Enabled = true
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	forceLocal := offline || standalone || cloudHashes || signaturePath != ""
 
 	// Try Daemon Connection
 	daemonURL := ""
@@ -246,10 +294,14 @@ func runScan(cmd *cobra.Command, args []string) error {
 		connectTimeout = 3 * time.Second
 	}
 
-	dsClient, daemonErr := client.NewClient(daemonURL, "", cfg.Daemon.DaemonToken, requestTimeout, connectTimeout)
+	var dsClient *client.Client
+	var daemonErr error
+	if !forceLocal {
+		dsClient, daemonErr = client.NewClient(daemonURL, "", cfg.Daemon.DaemonToken, requestTimeout, connectTimeout)
+	}
 	if daemonErr == nil && dsClient != nil {
 		if verbose {
-			fmt.Println("Connected to DarkScan daemon, routing scan request...")
+			fmt.Fprintln(os.Stderr, "Connected to DarkScan daemon, routing scan request...")
 		}
 
 		scanStart := time.Now()
@@ -261,27 +313,57 @@ func runScan(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("scan failed via daemon: %w", err)
 		}
 
-		printResults(results, time.Since(scanStart))
-		return nil
-	} else if !cfg.Daemon.AutoFallback {
+		return finishScan(results, time.Since(scanStart), nil)
+	} else if !forceLocal && !cfg.Daemon.AutoFallback {
 		return fmt.Errorf("daemon not found and auto_fallback is disabled: %v", daemonErr)
 	}
 
-	if verbose {
-		fmt.Printf("Daemon connect failed (%v), falling back to standalone engine initialization...\n", daemonErr)
+	if verbose && !forceLocal {
+		fmt.Fprintf(os.Stderr, "Daemon connect failed (%v), falling back to standalone engine initialization...\n", daemonErr)
 	}
 
 	s := scanner.New()
+	limits := scanner.DefaultLimits()
+	limits.Workers = cfg.Scan.Threads
+	if cfg.Scan.MaxFileSize > 0 {
+		limits.MaxFileBytes = cfg.Scan.MaxFileSize
+	}
+	if err := s.SetLimits(limits); err != nil {
+		return err
+	}
+	if builtinEnabled {
+		be := builtin.New()
+		if signaturePath != "" {
+			be, err = builtin.LoadSignatures(signaturePath)
+			if err != nil {
+				return err
+			}
+		}
+		s.RegisterEngine(be)
+	} else if signaturePath != "" {
+		return fmt.Errorf("--signatures requires --builtin")
+	}
+	if cloudHashes {
+		dac, err := darkapi.NewClient(cfg.DarkAPI)
+		if err != nil {
+			return err
+		}
+		engine, err := darkapi.NewHashEngine(dac, cloudMaxRequests)
+		if err != nil {
+			return err
+		}
+		s.RegisterEngine(engine)
+	}
 
 	// Optional DarkAPI.io threat-intel enrichment: for infected files only,
 	// look up the SHA-256 hash and attach the result. Best-effort, never fatal.
-	if cfg.DarkAPI.Enabled && cfg.DarkAPI.Features.HashLookup {
+	if !cloudHashes && cfg.DarkAPI.Enabled && cfg.DarkAPI.Features.HashLookup {
 		if dac, derr := darkapi.NewClient(cfg.DarkAPI); derr == nil {
 			s.SetThreatIntelEnricher(func(ctx context.Context, hash string) (interface{}, error) {
 				return dac.LookupHash(ctx, hash)
 			})
 			if verbose {
-				fmt.Println("DarkAPI.io threat-intel enrichment enabled")
+				fmt.Fprintln(os.Stderr, "DarkAPI.io threat-intel enrichment enabled")
 			}
 		} else if verbose {
 			fmt.Fprintf(os.Stderr, "Warning: DarkAPI enrichment disabled: %v\n", derr)
@@ -302,7 +384,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 		s.SetVFS(fs)
 		path = key // Update path correctly
-		fmt.Printf("Connected to AWS S3 bucket: %s\n", bucket)
+		fmt.Fprintf(os.Stderr, "Connected to AWS S3 bucket: %s\n", bucket)
 	} else if strings.HasPrefix(path, "nfs://") {
 		parts := strings.SplitN(strings.TrimPrefix(path, "nfs://"), "/", 2)
 		host := parts[0]
@@ -316,7 +398,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 		s.SetVFS(fs)
 		path = "/" // Root of the mount
-		fmt.Printf("Connected to NFS Target: %s@%s\n", mount, host)
+		fmt.Fprintf(os.Stderr, "Connected to NFS Target: %s@%s\n", mount, host)
 	} else if strings.HasPrefix(path, "ntfs://") {
 		imgPath := strings.TrimPrefix(path, "ntfs://")
 		part, err := local.NewPartition(imgPath)
@@ -329,16 +411,16 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 		s.SetVFS(fs)
 		path = "/"
-		fmt.Printf("Connected to NTFS Raw Partition: %s\n", imgPath)
+		fmt.Fprintf(os.Stderr, "Connected to NTFS Raw Partition: %s\n", imgPath)
 	} else {
 		s.SetVFS(local.New())
 	}
 
 	s.SetPasswordCallback(func(p string) (string, error) {
-		fmt.Printf("\n[SECURE PROMPT] Encrypted volume/archive detected (%s)\n", path)
-		fmt.Print("Enter decryption password: ")
+		fmt.Fprintf(os.Stderr, "\n[SECURE PROMPT] Encrypted volume/archive detected (%s)\n", path)
+		fmt.Fprint(os.Stderr, "Enter decryption password: ")
 		bytePassword, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
+		fmt.Fprintln(os.Stderr)
 		if err != nil {
 			return "", err
 		}
@@ -347,19 +429,22 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	if enableDocument {
 		if verbose {
-			fmt.Println("Initializing Document engine...")
+			fmt.Fprintln(os.Stderr, "Initializing Document engine...")
 		}
 		docEngine := document.New()
 		s.RegisterEngine(docEngine)
 		defer docEngine.Close()
 	}
 
-	if enableClamAV && cfg.ClamAV.Enabled {
+	if enableClamAV && (cfg.ClamAV.Enabled || cmd.Flags().Changed("clamav")) {
 		if verbose {
-			fmt.Println("Initializing ClamAV engine...")
+			fmt.Fprintln(os.Stderr, "Initializing ClamAV engine...")
 		}
 		clamavEngine, err := clamav.New(cfg.ClamAV.DatabasePath)
 		if err != nil {
+			if cmd.Flags().Changed("clamav") {
+				return fmt.Errorf("ClamAV requested but unavailable: %w", err)
+			}
 			fmt.Fprintf(os.Stderr, "Warning: Failed to initialize ClamAV: %v\n", err)
 		} else {
 			s.RegisterEngine(clamavEngine)
@@ -367,18 +452,21 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if enableYARA && cfg.YARA.Enabled {
+	if enableYARA {
 		rulesPath := yaraRulesPath
 		if rulesPath == "" {
 			rulesPath = cfg.YARA.RulesPath
 		}
+		if rulesPath == "" {
+			return fmt.Errorf("YARA requested but no rules configured")
+		}
 		if rulesPath != "" {
 			if verbose {
-				fmt.Println("Initializing YARA engine...")
+				fmt.Fprintln(os.Stderr, "Initializing YARA engine...")
 			}
 			yaraEngine, err := yara.New(rulesPath)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: Failed to initialize YARA: %v\n", err)
+				return fmt.Errorf("YARA requested but unavailable: %w", err)
 			} else {
 				s.RegisterEngine(yaraEngine)
 				defer yaraEngine.Close()
@@ -386,9 +474,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if enableCAPA && cfg.CAPA.Enabled {
+	if enableCAPA {
 		if verbose {
-			fmt.Println("Initializing CAPA engine...")
+			fmt.Fprintln(os.Stderr, "Initializing CAPA engine...")
 		}
 		capaRules := capaRulesPath
 		if capaRules == "" {
@@ -396,20 +484,20 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 		capaEngine, err := capa.New(cfg.CAPA.ExePath, capaRules)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: Failed to initialize CAPA: %v\n", err)
+			return fmt.Errorf("CAPA requested but unavailable: %w", err)
 		} else {
 			s.RegisterEngine(capaEngine)
 			defer capaEngine.Close()
 		}
 	}
 
-	if enableViper && cfg.Viper.Enabled {
+	if enableViper {
 		if verbose {
-			fmt.Println("Initializing Viper engine...")
+			fmt.Fprintln(os.Stderr, "Initializing Viper engine...")
 		}
 		viperEngine, err := viper.New(cfg.Viper.ExePath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: Failed to initialize Viper: %v\n", err)
+			return fmt.Errorf("Viper requested but unavailable: %w", err)
 		} else {
 			viperEngine.SetProject(cfg.Viper.ProjectName)
 			s.RegisterEngine(viperEngine)
@@ -419,32 +507,27 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	if enableHeuristics {
 		if verbose {
-			fmt.Println("Initializing Heuristics engine...")
+			fmt.Fprintln(os.Stderr, "Initializing Heuristics engine...")
 		}
 		heuristicsEngine := heuristics.New()
 		s.RegisterEngine(heuristicsEngine)
 		defer heuristicsEngine.Close()
 	}
 
-	if enableSandbox && cfg.Sandbox.Enabled {
+	if enableSandbox && !sandbox.Available() && cmd.Flags().Changed("sandbox") {
+		return fmt.Errorf("sandbox requested but unavailable in this build")
+	}
+	if enableSandbox && cfg.Sandbox.Enabled && sandbox.Available() {
 		if verbose {
-			fmt.Println("Initializing Unicorn Sandbox engine...")
+			fmt.Fprintln(os.Stderr, "Initializing Unicorn Sandbox engine...")
 		}
 		sandboxEngine := sandbox.New()
 		s.RegisterEngine(sandboxEngine)
 		defer sandboxEngine.Close()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		fmt.Println("\nReceived interrupt signal, stopping scan...")
-		cancel()
-	}()
 
 	db, dbErr := store.New(getStorePath())
 	if dbErr == nil {
@@ -469,89 +552,53 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	if info.IsDir() {
 		if verbose {
-			fmt.Printf("Scanning directory: %s (recursive: %v)\n", path, recursive)
+			fmt.Fprintf(os.Stderr, "Scanning directory: %s (recursive: %v)\n", path, recursive)
 		}
 		results, err = s.ScanDirectory(ctx, path, recursive)
 	} else {
 		if verbose {
-			fmt.Printf("Scanning file: %s\n", path)
+			fmt.Fprintf(os.Stderr, "Scanning file: %s\n", path)
 		}
 		results, err = s.ScanFile(ctx, path)
 	}
 
-	if err != nil {
-		return fmt.Errorf("scan failed: %w", err)
-	}
+	scanErr := err
 
 	duration := time.Since(startTime)
 
-	// Initialize quarantine manager if auto-quarantine is enabled
+	// Quarantine does not depend on optional SQLite history availability.
 	var qm *quarantine.Manager
 	if autoQuarantine {
-		darkscanDir, err := config.GetDarkscanDir()
-		if err == nil {
-			quarantineDir := filepath.Join(darkscanDir, "quarantine")
-			qm, _ = quarantine.New(quarantineDir)
+		dir, e := config.GetDarkscanDir()
+		if e == nil {
+			qm, e = quarantine.New(filepath.Join(dir, "quarantine"))
+		}
+		if e != nil {
+			scanErr = errors.Join(scanErr, fmt.Errorf("initialize quarantine: %w", e))
+		}
+	}
+	for _, r := range aggregateResults(results) {
+		var names []string
+		for _, threat := range r.Threats {
+			names = append(names, threat.Name)
+		}
+		if db != nil && r.Error == nil {
+			// Hash and analyze once per file, after combining all engine verdicts.
+			feats, e := forensics.NewAnalyzer(100).Analyze(r.FilePath)
+			if e == nil {
+				r.SHA256 = feats.SHA256
+				db.UpdateHashCache(store.HashCacheEntry{Hash: feats.SHA256, MD5: feats.MD5, SHA1: feats.SHA1, SHA256: feats.SHA256, FileSize: feats.Size, Infected: r.Infected, Threats: strings.Join(names, ",")})
+			}
+			db.RecordScan(store.ScanRecord{FilePath: r.FilePath, Infected: r.Infected, Threats: strings.Join(names, ","), ScanTime: time.Now(), FileHash: r.SHA256})
+		}
+		if qm != nil && r.Infected {
+			if _, e := qm.Quarantine(r.FilePath, names, "Combined scanner verdict"); e != nil {
+				scanErr = errors.Join(scanErr, fmt.Errorf("quarantine %s: %w", r.FilePath, e))
+			}
 		}
 	}
 
-	if db != nil && len(results) > 0 {
-		analyzer := forensics.NewAnalyzer(100) // 100MB threshold
-
-		for _, r := range results {
-			threats := ""
-			threatList := make([]string, 0)
-			for i, t := range r.Threats {
-				if i > 0 {
-					threats += ","
-				}
-				threats += t.Name
-				threatList = append(threatList, t.Name)
-			}
-
-			// Calculate file hashes for hash cache
-			var fileHash string
-			features, err := analyzer.Analyze(r.FilePath)
-			if err == nil && features != nil {
-				fileHash = features.SHA256
-
-				// Update hash cache
-				db.UpdateHashCache(store.HashCacheEntry{
-					Hash:     fileHash,
-					MD5:      features.MD5,
-					SHA1:     features.SHA1,
-					SHA256:   features.SHA256,
-					FileSize: features.Size,
-					Infected: r.Infected,
-					Threats:  threats,
-				})
-			}
-
-			// Quarantine infected files if auto-quarantine is enabled
-			if autoQuarantine && r.Infected && qm != nil {
-				detectionInfo := fmt.Sprintf("Detected by %s", r.ScanEngine)
-				_, qErr := qm.Quarantine(r.FilePath, threatList, detectionInfo)
-				if qErr != nil {
-					fmt.Fprintf(os.Stderr, "Warning: Failed to quarantine %s: %v\n", r.FilePath, qErr)
-				} else if verbose {
-					fmt.Printf("Quarantined: %s\n", r.FilePath)
-				}
-			}
-
-			// Record in scan history
-			db.RecordScan(store.ScanRecord{
-				FilePath: r.FilePath,
-				Infected: r.Infected,
-				Threats:  threats,
-				ScanTime: time.Now(),
-				FileHash: fileHash,
-			})
-		}
-	}
-
-	printResults(results, duration)
-
-	return nil
+	return finishScan(results, duration, scanErr)
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
@@ -687,12 +734,15 @@ func printResults(results []*scanner.ScanResult, duration time.Duration) {
 	threatsByFile := make(map[string][]scanner.Threat)
 
 	for _, result := range results {
-		if result.Error != nil {
-			errors++
+		if result == nil {
 			continue
 		}
+		if result.Error != nil {
+			errors++
+			fmt.Fprintf(os.Stderr, "%s [%s]: %v\n", result.FilePath, result.ScanEngine, result.Error)
+		}
 
-		if result.Infected {
+		if len(result.Threats) > 0 {
 			infected++
 			threatsByFile[result.FilePath] = append(threatsByFile[result.FilePath], result.Threats...)
 		} else {
@@ -720,9 +770,15 @@ func printResults(results []*scanner.ScanResult, duration time.Duration) {
 	fmt.Println("\n" + strings.Repeat("-", 70))
 	fmt.Println("SUMMARY")
 	fmt.Println(strings.Repeat("-", 70))
-	fmt.Printf("Files scanned:   %d\n", len(results))
+	summary := buildReport(results, duration).Summary
+	infected = summary.InfectedFiles
+	clean = summary.CleanFiles
+	errors = summary.Errors
+	fmt.Printf("Files scanned:   %d\n", summary.TotalFiles)
 	fmt.Printf("Threats found:   %d\n", infected)
-	fmt.Printf("Clean:           %d\n", clean)
+	fmt.Printf("No findings:     %d\n", clean)
+	fmt.Printf("Advisory files:  %d\n", summary.AdvisoryFiles)
+	fmt.Printf("Incomplete:      %d\n", summary.IncompleteFiles)
 	fmt.Printf("Errors:          %d\n", errors)
 	fmt.Printf("Scan duration:   %s\n", duration.Round(time.Millisecond))
 	fmt.Println(strings.Repeat("=", 70))

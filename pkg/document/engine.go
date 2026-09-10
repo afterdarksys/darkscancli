@@ -42,7 +42,7 @@ func (e *DocumentEngine) Scan(ctx context.Context, path string) (*scanner.ScanRe
 	if strings.HasSuffix(lowerPath, ".pdf") {
 		return e.scanPDF(path, result)
 	}
-	if strings.HasSuffix(lowerPath, ".docx") || strings.HasSuffix(lowerPath, ".xlsx") || strings.HasSuffix(lowerPath, ".pptm") || strings.HasSuffix(lowerPath, ".docm") || strings.HasSuffix(lowerPath, ".xlsm") || strings.HasSuffix(lowerPath, ".pptm") {
+	if strings.HasSuffix(lowerPath, ".pptx") || strings.HasSuffix(lowerPath, ".docx") || strings.HasSuffix(lowerPath, ".xlsx") || strings.HasSuffix(lowerPath, ".pptm") || strings.HasSuffix(lowerPath, ".docm") || strings.HasSuffix(lowerPath, ".xlsm") || strings.HasSuffix(lowerPath, ".pptm") {
 		return e.scanOfficeOOXML(path, result)
 	}
 	if strings.HasSuffix(lowerPath, ".doc") || strings.HasSuffix(lowerPath, ".xls") || strings.HasSuffix(lowerPath, ".ppt") {
@@ -56,6 +56,9 @@ func (e *DocumentEngine) Scan(ctx context.Context, path string) (*scanner.ScanRe
 		f.Read(magic)
 		f.Close()
 
+		if string(magic[:4]) == "PK\x03\x04" {
+			return e.scanOfficeOOXML(path, result)
+		}
 		if string(magic[:4]) == "%PDF" {
 			return e.scanPDF(path, result)
 		}
@@ -85,15 +88,15 @@ func (e *DocumentEngine) scanPDF(path string, res *scanner.ScanResult) (*scanner
 		Severity string
 		Desc     string
 	}{
-		{[]string{"/JS ", "/JavaScript ", "/JS\r", "/JavaScript\r", "/JS\n", "/JavaScript\n"}, "Embedded JavaScript", "Suspicious", "Contains AcroJS which could execute malicious logic"},
+		{[]string{"/JS ", "/JavaScript ", "/JS\r", "/JavaScript\r", "/JS\n", "/JavaScript\n"}, "Embedded JavaScript", "Medium", "Contains AcroJS which could execute malicious logic"},
 		{[]string{"/Launch ", "/OpenAction ", "/Launch\r", "/OpenAction\r", "/Launch\n", "/OpenAction\n"}, "Auto-Execution", "High", "Contains actions that execute automatically upon opening"},
-		{[]string{"/EmbeddedFiles "}, "Embedded Objects", "Suspicious", "Contains embedded files which could be dropped payloads"},
+		{[]string{"/EmbeddedFiles "}, "Embedded Objects", "Medium", "Contains embedded files which could be dropped payloads"},
 	}
 
 	for _, r := range rules {
 		for _, kw := range r.Keywords {
 			if strings.Contains(s, kw) {
-				res.Infected = true
+				// Static document indicators are advisory, not confirmed malware.
 				res.Threats = append(res.Threats, scanner.Threat{
 					Name:        r.Name,
 					Severity:    r.Severity,
@@ -128,7 +131,7 @@ func (e *DocumentEngine) scanOfficeOOXML(path string, res *scanner.ScanResult) (
 				s := string(buf[:n])
 
 				if strings.Contains(s, "AutoOpen") || strings.Contains(s, "Document_Open") || strings.Contains(s, "Workbook_Open") {
-					res.Infected = true
+					// Static document indicators are advisory, not confirmed malware.
 					res.Threats = append(res.Threats, scanner.Threat{
 						Name:        "Macro Auto-Execution",
 						Severity:    "Critical",
@@ -137,7 +140,7 @@ func (e *DocumentEngine) scanOfficeOOXML(path string, res *scanner.ScanResult) (
 					})
 				}
 				if strings.Contains(s, "CreateObject") || strings.Contains(s, "WScript.Shell") || strings.Contains(s, "Shell") {
-					res.Infected = true
+					// Static document indicators are advisory, not confirmed malware.
 					res.Threats = append(res.Threats, scanner.Threat{
 						Name:        "Macro Shell Execution",
 						Severity:    "Critical",
@@ -150,11 +153,11 @@ func (e *DocumentEngine) scanOfficeOOXML(path string, res *scanner.ScanResult) (
 	}
 
 	if hasMacros {
-		res.Infected = true
+		// Static document indicators are advisory, not confirmed malware.
 		// Make sure not to duplicate threat names if possible, but it's okay for an array
 		res.Threats = append(res.Threats, scanner.Threat{
 			Name:        "VBA Macros",
-			Severity:    "Suspicious",
+			Severity:    "Medium",
 			Description: "Document contains embedded VBA macros",
 			Engine:      e.Name(),
 		})
@@ -175,7 +178,7 @@ func (e *DocumentEngine) scanOfficeOLE(path string, res *scanner.ScanResult) (*s
 	s := string(head[:n])
 
 	if strings.Contains(s, "AutoOpen") || strings.Contains(s, "Document_Open") || strings.Contains(s, "Workbook_Open") {
-		res.Infected = true
+		// Static document indicators are advisory, not confirmed malware.
 		res.Threats = append(res.Threats, scanner.Threat{
 			Name:        "Macro Auto-Execution",
 			Severity:    "Critical",
@@ -184,7 +187,7 @@ func (e *DocumentEngine) scanOfficeOLE(path string, res *scanner.ScanResult) (*s
 		})
 	}
 	if strings.Contains(s, "CreateObject") || strings.Contains(s, "WScript.Shell") {
-		res.Infected = true
+		// Static document indicators are advisory, not confirmed malware.
 		res.Threats = append(res.Threats, scanner.Threat{
 			Name:        "Macro Shell Execution",
 			Severity:    "Critical",

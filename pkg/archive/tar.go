@@ -2,7 +2,7 @@ package archive
 
 import (
 	"archive/tar"
-	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"os"
@@ -12,82 +12,72 @@ import (
 
 type TarExtractor struct{}
 
-func (t *TarExtractor) Name() string {
-	return "TAR"
-}
-
+func (t *TarExtractor) Name() string { return "TAR" }
 func (t *TarExtractor) CanHandle(path string) bool {
+	f, err := os.Open(path)
+	if err == nil {
+		defer f.Close()
+		var b [512]byte
+		n, _ := f.Read(b[:])
+		if n >= 262 && string(b[257:262]) == "ustar" {
+			return true
+		}
+		if n >= 2 && b[0] == 0x1f && b[1] == 0x8b {
+			return true
+		}
+	}
 	ext := strings.ToLower(filepath.Ext(path))
-	return ext == ".tar"
+	return ext == ".tar" || ext == ".tgz" || ext == ".gz"
 }
-
 func (t *TarExtractor) Extract(ctx context.Context, path string, opts ExtractOptions) ([]ExtractedFile, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-
-	tr := tar.NewReader(f)
-	var extracted []ExtractedFile
-	maxBytes := opts.MaxFileSizeMB * 1024 * 1024
-
-	for {
-		select {
-		case <-ctx.Done():
-			return extracted, ctx.Err()
-		default:
+	var magic [2]byte
+	_, err = io.ReadFull(f, magic[:])
+	if err != nil {
+		return nil, err
+	}
+	if _, err = f.Seek(0, 0); err != nil {
+		return nil, err
+	}
+	var reader io.Reader = f
+	if magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return nil, err
 		}
-
-		hdr, err := tr.Next()
+		defer gz.Close()
+		// Treat gzip as a single member; scanner recursively identifies a contained TAR.
+		ex, err := newBudget(opts).extract(ctx, gz, strings.TrimSuffix(filepath.Base(path), ".gz"), 0)
+		if err != nil {
+			return nil, err
+		}
+		return []ExtractedFile{ex}, nil
+	}
+	tr := tar.NewReader(reader)
+	budget := newBudget(opts)
+	var files []ExtractedFile
+	for {
+		if err := ctx.Err(); err != nil {
+			return files, err
+		}
+		h, err := tr.Next()
 		if err == io.EOF {
-			break
+			return files, nil
 		}
 		if err != nil {
-			return extracted, err
+			return files, err
 		}
-
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
-			continue // Skip directories, links, etc
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+			continue
 		}
-
-		if strings.Contains(hdr.Name, "..") {
-			continue // Tar slip protection
+		ex, err := budget.extract(ctx, tr, h.Name, h.Size)
+		if err != nil {
+			return files, err
 		}
-
-		lr := io.LimitReader(tr, maxBytes)
-
-		if opts.InMemory && hdr.Size < (opts.MaxMemoryMB*1024*1024) {
-			buf := new(bytes.Buffer)
-			_, err := io.Copy(buf, lr)
-			if err != nil {
-				continue
-			}
-			extracted = append(extracted, ExtractedFile{
-				Name:    hdr.Name,
-				Size:    int64(buf.Len()),
-				IsMem:   true,
-				Content: buf.Bytes(),
-			})
-		} else {
-			tmpFile, err := os.CreateTemp("", "darkscan-ext-*")
-			if err != nil {
-				continue
-			}
-			_, err = io.Copy(tmpFile, lr)
-			tmpFile.Close()
-			if err != nil {
-				os.Remove(tmpFile.Name())
-				continue
-			}
-			extracted = append(extracted, ExtractedFile{
-				Name:  hdr.Name,
-				Path:  tmpFile.Name(),
-				Size:  hdr.Size,
-				IsMem: false,
-			})
-		}
+		files = append(files, ex)
 	}
-
-	return extracted, nil
 }

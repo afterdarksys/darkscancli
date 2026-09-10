@@ -167,15 +167,21 @@ func Load(path string) (*Config, error) {
 			if err := cfg.Save(path); err != nil {
 				return nil, fmt.Errorf("failed to create default config: %w", err)
 			}
+			applyEnvironment(cfg)
 			return cfg, nil
 		}
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	var config Config
+	config := *DefaultConfig()
 	if err := json.Unmarshal(data, &config); err != nil {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
+	applyEnvironment(&config)
+	return &config, nil
+}
+
+func applyEnvironment(config *Config) {
 	// Prefer environment variables for secrets so config files can be backed up
 	// without embedding credentials.
 	if value := os.Getenv("DARKSCAN_DAEMON_TOKEN"); value != "" {
@@ -188,7 +194,6 @@ func Load(path string) (*Config, error) {
 		config.FileHashes.APIKey = value
 	}
 
-	return &config, nil
 }
 
 func (c *Config) Save(path string) error {
