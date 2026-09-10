@@ -29,3 +29,23 @@ jobs:
         run: go test -race ./...
       - name: Build
         run: go build ./cmd/darkscan ./cmd/darkscand ./cmd/darkscan-carve ./cmd/darkscan-stego
+
+  portable:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Vet portable scanner
+        run: go vet ./...
+      - name: Test without native libraries
+        run: go test ./...
+      - name: Build portable commands
+        run: go build ./cmd/darkscan ./cmd/darkscand ./cmd/darkscan-carve ./cmd/darkscan-stego

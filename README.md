@@ -1,5 +1,31 @@
 # DarkScan
 
+## Portable offline scanning and DarkAPI detection
+
+Build without native antivirus libraries:
+
+```sh
+CGO_ENABLED=0 go build -o darkscan ./cmd/darkscan
+./darkscan scan --offline --clamav=false ./downloads
+./darkscan scan --offline --clamav=false --fail-on high --output json ./project
+```
+
+The default Builtin engine detects EICAR and optional local SHA-256 signatures, and reports advisory secret/script patterns with matched secret content redacted. Document and behavioral heuristics are advisory. Offline mode bypasses the daemon, cloud enrichment and S3/NFS access. Native ClamAV/YARA/Unicorn remain optional additions.
+
+Check every scanned object's hash against DarkAPI (only SHA-256 is sent):
+
+```sh
+# Supply DARKAPI_API_KEY through your environment or secret manager.
+./darkscan scan --cloud-hashes --cloud-max-requests 1000 --output json ./downloads
+```
+
+`--cloud-hashes` runs locally and uses DarkAPI's `is_malicious` verdict, bounded requests and an in-memory cache. API failures and exhausted budgets make the scan incomplete. Unknown hashes are not proof of safety. `--offline` and `--cloud-hashes` cannot be combined.
+
+Use `--signatures ./signatures.json` with an array of objects containing `sha256` (64 hexadecimal characters), `name`, and `severity` (`low`, `medium`, `high`, or `critical`). The file is loaded locally; advisory matches do not trigger automatic quarantine. Exit codes are **0** for no policy-triggering findings, **2** for detections or the selected `--fail-on` threshold, and **1** for incomplete scans or operational failures.
+
+Reports preserve per-engine evidence while counting unique report paths. Archive members and extended attributes are separate paths. Defaults bound each input to 100 MiB and each archive tree to 500 MiB expanded data, 10,000 members and five extraction levels. See [the review and capability limits](docs/SCANNER_REVIEW.md) for validation, compatibility changes and remaining work.
+
+
 DarkScan is an open-source, multi-engine malware scanner written in Go. It integrates multiple detection engines to provide comprehensive malware analysis capabilities.
 
 ## Features
