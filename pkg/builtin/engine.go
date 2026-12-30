@@ -39,11 +39,21 @@ func LoadSignatures(path string) (*Engine, error) {
 	if len(data) > 4<<20 {
 		return nil, fmt.Errorf("signature file exceeds 4 MiB")
 	}
+	return ParseSignatures(data)
+}
+
+func ParseSignatures(data []byte) (*Engine, error) {
+	if len(data) > 4<<20 {
+		return nil, fmt.Errorf("signature file exceeds 4 MiB")
+	}
 	var entries []Signature
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&entries); err != nil {
 		return nil, err
+	}
+	if entries == nil {
+		return nil, fmt.Errorf("expected signature array")
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
@@ -69,9 +79,10 @@ func LoadSignatures(path string) (*Engine, error) {
 	}
 	return e, nil
 }
-func (e *Engine) Name() string                 { return "Builtin" }
-func (e *Engine) Update(context.Context) error { return nil }
-func (e *Engine) Close() error                 { return nil }
+func (e *Engine) MatchHash(hash string) (Signature, bool) { s, ok := e.signatures[hash]; return s, ok }
+func (e *Engine) Name() string                            { return "Builtin" }
+func (e *Engine) Update(context.Context) error            { return nil }
+func (e *Engine) Close() error                            { return nil }
 func (e *Engine) Scan(ctx context.Context, path string) (*scanner.ScanResult, error) {
 	f, err := os.Open(path)
 	if err != nil {

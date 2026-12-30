@@ -307,7 +307,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	forceLocal := offline || standalone || cloudHashes || signaturePath != ""
+	forceLocal := definitionKey != "" || offline || standalone || cloudHashes || signaturePath != ""
 	if !forceLocal && needsLocalScan(cmd, cfg) {
 		if !cfg.Daemon.AutoFallback {
 			return fmt.Errorf("daemon cannot honor these scan options and auto_fallback is disabled; use --standalone to explicitly run locally")
@@ -372,8 +372,17 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if err := s.SetLimits(limits); err != nil {
 		return err
 	}
+	if definitionKey != "" && signaturePath != "" {
+		return fmt.Errorf("choose --definitions-key or --signatures")
+	}
 	if builtinEnabled {
 		be := builtin.New()
+		if definitionKey != "" {
+			_, be, err = installedDefinitions(definitionKey)
+			if err != nil {
+				return err
+			}
+		}
 		if signaturePath != "" {
 			be, err = builtin.LoadSignatures(signaturePath)
 			if err != nil {
@@ -381,8 +390,8 @@ func runScan(cmd *cobra.Command, args []string) error {
 			}
 		}
 		s.RegisterEngine(be)
-	} else if signaturePath != "" {
-		return fmt.Errorf("--signatures requires --builtin")
+	} else if signaturePath != "" || definitionKey != "" {
+		return fmt.Errorf("definitions require --builtin")
 	}
 	if cloudHashes {
 		dac, err := darkapi.NewClient(cfg.DarkAPI)
