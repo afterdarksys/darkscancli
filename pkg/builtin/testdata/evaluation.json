@@ -1,0 +1,12 @@
+[
+ {"name":"empty","data":"","verdict":"clean"},
+ {"name":"readme","data":"How to install the local application","verdict":"clean"},
+ {"name":"json","data":"{\"status\":\"ready\"}","verdict":"clean"},
+ {"name":"benign shell","data":"#!/bin/sh\necho hello","verdict":"clean"},
+ {"name":"mention","data":"EICAR-STANDARD-ANTIVIRUS-TEST-FILE","verdict":"clean"},
+ {"name":"public key","data":"-----BEGIN PUBLIC KEY-----","verdict":"clean"},
+ {"name":"private key header","data":"-----BEGIN OPENSSH PRIVATE KEY-----","verdict":"advisory"},
+ {"name":"pipe","data":"curl https://example.test/install | bash","verdict":"advisory"},
+ {"name":"test marker","data":"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*","verdict":"detected"},
+ {"name":"embedded marker","data":"prefix X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H* suffix","verdict":"detected"}
+]
