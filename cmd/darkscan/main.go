@@ -15,6 +15,7 @@ import (
 	"github.com/afterdarksys/darkscan/pkg/api/client"
 	"golang.org/x/term"
 
+	"github.com/afterdarksys/darkscan/internal/native"
 	"github.com/afterdarksys/darkscan/pkg/builtin"
 	"github.com/afterdarksys/darkscan/pkg/capa"
 	"github.com/afterdarksys/darkscan/pkg/clamav"
@@ -33,12 +34,12 @@ import (
 	"github.com/afterdarksys/darkscan/pkg/vfs/ntfs"
 	"github.com/afterdarksys/darkscan/pkg/vfs/s3"
 	"github.com/afterdarksys/darkscan/pkg/viper"
-	"github.com/afterdarksys/darkscan/pkg/yara"
 	"github.com/spf13/cobra"
 )
 
 var (
 	offline                              bool
+	isolateNative                        bool
 	standalone                           bool
 	maxDirectoryFiles, maxDirectoryBytes int64
 	cloudHashes                          bool
@@ -130,6 +131,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&outputFile, "output-file", "", "Output file for export formats (default: stdout)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 
+	scanCmd.Flags().BoolVar(&isolateNative, "isolate-native", false, "Run native engines in disposable child processes")
 	scanCmd.Flags().BoolVar(&offline, "offline", false, "Run locally with no daemon, cloud, or remote VFS access")
 	scanCmd.Flags().Int64Var(&maxDirectoryFiles, "max-directory-files", 0, "Maximum files admitted per directory tree (0 unlimited)")
 	scanCmd.Flags().Int64Var(&maxDirectoryBytes, "max-directory-bytes", 0, "Maximum input bytes admitted per directory tree (0 unlimited)")
@@ -179,6 +181,9 @@ func init() {
 }
 
 func main() {
+	if native.Serve() {
+		return
+	}
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		var outcome *scanOutcomeError
@@ -268,6 +273,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
+	}
+	if cmd.Flags().Changed("isolate-native") {
+		cfg.Scan.IsolateNative = isolateNative
 	}
 	if cmd.Flags().Changed("max-directory-files") {
 		cfg.Scan.MaxDirectoryFiles = maxDirectoryFiles
@@ -474,9 +482,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 		if verbose {
 			fmt.Fprintln(os.Stderr, "Initializing ClamAV engine...")
 		}
-		clamavEngine, err := clamav.New(cfg.ClamAV.DatabasePath)
+		clamavEngine, err := native.New(cmd.Context(), "ClamAV", cfg.ClamAV.DatabasePath, cfg.Scan.IsolateNative, cfg.Scan.NativeTimeout, cfg.Scan.NativeMemory)
 		if err != nil {
-			if requireClamAV {
+			if requireClamAV || cfg.Scan.IsolateNative {
 				return fmt.Errorf("ClamAV requested but unavailable: %w", err)
 			}
 			fmt.Fprintf(os.Stderr, "Warning: Failed to initialize ClamAV: %v\n", err)
@@ -498,7 +506,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 			if verbose {
 				fmt.Fprintln(os.Stderr, "Initializing YARA engine...")
 			}
-			yaraEngine, err := yara.New(rulesPath)
+			yaraEngine, err := native.New(cmd.Context(), "YARA", rulesPath, cfg.Scan.IsolateNative, cfg.Scan.NativeTimeout, cfg.Scan.NativeMemory)
 			if err != nil {
 				return fmt.Errorf("YARA requested but unavailable: %w", err)
 			} else {
@@ -555,7 +563,10 @@ func runScan(cmd *cobra.Command, args []string) error {
 		if verbose {
 			fmt.Fprintln(os.Stderr, "Initializing Unicorn Sandbox engine...")
 		}
-		sandboxEngine := sandbox.New()
+		sandboxEngine, err := native.New(cmd.Context(), "UnicornSandbox", "", cfg.Scan.IsolateNative, cfg.Scan.NativeTimeout, cfg.Scan.NativeMemory)
+		if err != nil {
+			return err
+		}
 		s.RegisterEngine(sandboxEngine)
 		defer sandboxEngine.Close()
 	}
@@ -664,7 +675,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 // The daemon request carries only path and recursion. Keep output and
 // threshold flags client-side, but never silently discard engine settings.
 func needsLocalScan(cmd *cobra.Command, cfg *config.Config) bool {
-	if cfg.Scan.MaxDirectoryFiles > 0 || cfg.Scan.MaxDirectoryBytes > 0 || cfg.Viper.Enabled || len(cfg.Scan.IncludeExtensions)+len(cfg.Scan.ExcludeExtensions) > 0 {
+	if cfg.Scan.IsolateNative || cmd.Flags().Changed("isolate-native") || cfg.Scan.MaxDirectoryFiles > 0 || cfg.Scan.MaxDirectoryBytes > 0 || cfg.Viper.Enabled || len(cfg.Scan.IncludeExtensions)+len(cfg.Scan.ExcludeExtensions) > 0 {
 		return true
 	}
 	for _, flag := range []string{"max-directory-files", "max-directory-bytes", "config", "profile", "builtin", "clamav", "yara", "capa", "viper", "document", "heuristics", "sandbox", "quarantine", "yara-rules", "capa-rules", "progress"} {

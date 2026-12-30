@@ -85,6 +85,9 @@ type FileHashesConfig struct {
 }
 
 type ScanConfig struct {
+	IsolateNative     bool     `json:"isolate_native"`
+	NativeTimeout     int      `json:"native_timeout_seconds"`
+	NativeMemory      uint64   `json:"native_memory_mib"`
 	MaxDirectoryFiles int64    `json:"max_directory_files"`
 	MaxDirectoryBytes int64    `json:"max_directory_bytes"`
 	Recursive         bool     `json:"recursive"`
@@ -315,6 +318,12 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("FileHashes base URL is required when FileHashes is enabled")
 	}
 
+	if c.Scan.NativeTimeout < 0 || c.Scan.NativeTimeout > 86400 || c.Scan.NativeMemory > 1<<30 {
+		return fmt.Errorf("invalid native worker limits")
+	}
+	if !c.Scan.IsolateNative && (c.Scan.NativeTimeout != 0 || c.Scan.NativeMemory != 0) {
+		return fmt.Errorf("native limits require isolate_native")
+	}
 	if c.Scan.MaxDirectoryBytes < 0 || c.Scan.MaxDirectoryFiles < 0 {
 		return fmt.Errorf("directory limits must be nonnegative")
 	}

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/afterdarksys/darkscan/internal/native"
 	"github.com/afterdarksys/darkscan/pkg/api/server"
 	"github.com/afterdarksys/darkscan/pkg/capa"
 	"github.com/afterdarksys/darkscan/pkg/clamav"
@@ -19,7 +20,6 @@ import (
 	"github.com/afterdarksys/darkscan/pkg/license"
 	"github.com/afterdarksys/darkscan/pkg/sandbox"
 	"github.com/afterdarksys/darkscan/pkg/scanner"
-	"github.com/afterdarksys/darkscan/pkg/yara"
 	"github.com/spf13/cobra"
 )
 
@@ -51,6 +51,9 @@ func init() {
 }
 
 func main() {
+	if native.Serve() {
+		return
+	}
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
@@ -124,7 +127,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// ClamAV
 	if cfg.ClamAV.Enabled {
-		clamavEngine, err := clamav.New(cfg.ClamAV.DatabasePath)
+		clamavEngine, err := native.New(ctx, "ClamAV", cfg.ClamAV.DatabasePath, cfg.Scan.IsolateNative, cfg.Scan.NativeTimeout, cfg.Scan.NativeMemory)
 		if err == nil {
 			s.RegisterEngine(clamavEngine)
 			reload = clamavEngine.Update
@@ -165,17 +168,23 @@ func runServer(cmd *cobra.Command, args []string) error {
 				}()
 			}
 		} else {
+			if cfg.Scan.IsolateNative {
+				return err
+			}
 			log.Printf("Warning: Failed to initialize ClamAV: %v", err)
 		}
 	}
 
 	// YARA
 	if cfg.YARA.Enabled {
-		yaraEngine, err := yara.New(cfg.YARA.RulesPath)
+		yaraEngine, err := native.New(ctx, "YARA", cfg.YARA.RulesPath, cfg.Scan.IsolateNative, cfg.Scan.NativeTimeout, cfg.Scan.NativeMemory)
 		if err == nil {
 			s.RegisterEngine(yaraEngine)
 			defer yaraEngine.Close()
 		} else {
+			if cfg.Scan.IsolateNative {
+				return err
+			}
 			log.Printf("Warning: Failed to initialize YARA: %v", err)
 		}
 	}
@@ -198,7 +207,10 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Sandbox
 	if cfg.Sandbox.Enabled && sandbox.Available() {
-		sandboxEngine := sandbox.New()
+		sandboxEngine, err := native.New(ctx, "UnicornSandbox", "", cfg.Scan.IsolateNative, cfg.Scan.NativeTimeout, cfg.Scan.NativeMemory)
+		if err != nil {
+			return err
+		}
 		s.RegisterEngine(sandboxEngine)
 		defer sandboxEngine.Close()
 	}
