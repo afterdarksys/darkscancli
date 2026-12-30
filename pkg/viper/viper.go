@@ -123,7 +123,7 @@ func (e *Engine) searchByHash(ctx context.Context, hash string) ([]ViperNote, er
 
 	var notes []ViperNote
 	if err := json.Unmarshal(output, &notes); err != nil {
-		return nil, fmt.Errorf("invalid Viper response: %w",err)
+		return nil, fmt.Errorf("invalid Viper response: %w", err)
 	}
 
 	return notes, nil

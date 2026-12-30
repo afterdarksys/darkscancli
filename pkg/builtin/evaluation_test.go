@@ -12,7 +12,11 @@ import (
 // TestEvaluation is a regression corpus. Both positive controls use EICAR.
 func TestEvaluation(t *testing.T) {
 	var cases []struct{ Name, Data, Verdict string }
-	data, err := os.ReadFile("testdata/evaluation.json")
+	manifest := os.Getenv("DARKSCAN_EVALUATION")
+	if manifest == "" {
+		manifest = "testdata/evaluation.json"
+	}
+	data, err := os.ReadFile(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,6 +24,12 @@ func TestEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := New()
+	if rules := os.Getenv("DARKSCAN_EVALUATION_RULES"); rules != "" {
+		e, err = LoadSignatures(rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var tp, fp, tn, fn, correct int
 	for _, tc := range cases {
 		r, err := e.ScanReader(context.Background(), strings.NewReader(tc.Data), tc.Name)
@@ -52,7 +62,7 @@ func TestEvaluation(t *testing.T) {
 	if tp+fn == 0 || fp+tn == 0 {
 		t.Fatal("both classes required")
 	}
-	t.Logf("synthetic verdict accuracy %d/%d, detection TP=%d FP=%d TN=%d FN=%d recall=%.3f false-positive rate=%.3f", correct, len(cases), tp, fp, tn, fn, float64(tp)/float64(tp+fn), float64(fp)/float64(fp+tn))
+	t.Logf("corpus verdict accuracy %d/%d, detection TP=%d FP=%d TN=%d FN=%d recall=%.3f false-positive rate=%.3f", correct, len(cases), tp, fp, tn, fn, float64(tp)/float64(tp+fn), float64(fp)/float64(fp+tn))
 }
 func BenchmarkBuiltin(b *testing.B) {
 	e := New()

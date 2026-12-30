@@ -49,3 +49,5 @@ jobs:
         run: go test ./...
       - name: Build portable commands
         run: go build ./cmd/darkscan ./cmd/darkscand ./cmd/darkscan-carve ./cmd/darkscan-stego
+      - name: Check signed receipt and definition workflows
+        run: sh tests/receipts.sh

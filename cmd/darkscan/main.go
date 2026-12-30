@@ -314,14 +314,17 @@ func runScan(cmd *cobra.Command, args []string) error {
 		if !builtinEnabled {
 			return fmt.Errorf("signed receipts require Builtin")
 		}
-		if receiptPath == outputFile {
+		if outputFile != "" && filepath.Clean(receiptPath) == filepath.Clean(outputFile) {
 			return fmt.Errorf("receipt and report must have different destinations")
 		}
 		if _, err := os.Lstat(receiptPath); !os.IsNotExist(err) {
 			return fmt.Errorf("receipt destination must be new")
 		}
 	}
-	forceLocal := receiptPath != "" || definitionKey != "" || offline || standalone || cloudHashes || signaturePath != ""
+	if (baseline != "") != (baselineKey != "") || (baseline != "" && !builtinEnabled) {
+		return fmt.Errorf("--incremental requires --receipt-key and Builtin")
+	}
+	forceLocal := baseline != "" || receiptPath != "" || definitionKey != "" || offline || standalone || cloudHashes || signaturePath != ""
 	if !forceLocal && needsLocalScan(cmd, cfg) {
 		if !cfg.Daemon.AutoFallback {
 			return fmt.Errorf("daemon cannot honor these scan options and auto_fallback is disabled; use --standalone to explicitly run locally")
@@ -390,11 +393,15 @@ func runScan(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("choose --definitions-key or --signatures")
 	}
 	var doc *receipt
-	if receiptPath != "" {
-		digest, e := binaryDigest()
+	var digest string
+	if receiptPath != "" || baseline != "" {
+		var e error
+		digest, e = binaryDigest()
 		if e != nil {
 			return e
 		}
+	}
+	if receiptPath != "" {
 		doc = &receipt{Version: rootCmd.Version, BinarySHA256: digest, Target: path, Limits: limits, Recursive: recursive, Offline: offline, IsolateNative: cfg.Scan.IsolateNative, AutoQuarantine: autoQuarantine, IncludeExtensions: cfg.Scan.IncludeExtensions, ExcludeExtensions: cfg.Scan.ExcludeExtensions, FailOn: failOn}
 	}
 	if builtinEnabled {
@@ -418,7 +425,18 @@ func runScan(cmd *cobra.Command, args []string) error {
 		if doc != nil {
 			doc.DefinitionsSHA256 = be.Digest()
 		}
-		s.RegisterEngine(be)
+		var effective scanner.Engine = be
+		if baseline != "" {
+			prior, e := readReceipt(baseline, baselineKey)
+			if e != nil {
+				return e
+			}
+			effective, e = incremental(be, prior, digest)
+			if e != nil {
+				return e
+			}
+		}
+		s.RegisterEngine(effective)
 	} else if signaturePath != "" || definitionKey != "" {
 		return fmt.Errorf("definitions require --builtin")
 	}
@@ -847,6 +865,7 @@ func printResults(report ScanReport) {
 		fmt.Printf("Non-regular entries: %d  Subdirectories pruned: %d  Walk complete: %t\n", d.NonRegular, d.PrunedDirectories, d.WalkComplete)
 	}
 	fmt.Printf("Report paths:    %d\n", summary.TotalFiles)
+	fmt.Printf("Builtin reused:  %d\n", summary.ReusedBuiltin)
 	fmt.Printf("Completed paths: %d\n", summary.CompletedFiles)
 	fmt.Printf("Scan incomplete: %t\n", summary.Incomplete)
 	fmt.Printf("Threats found:   %d\n", summary.InfectedFiles)

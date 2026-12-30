@@ -1,5 +1,7 @@
 # DarkScan
 
+See [native workers, signed definitions and scan history](docs/TRUSTED_SCANS.md) for isolation, benchmarks, signed receipts, incremental scans and retrospective hash checks.
+
 ## Scan policy and definition updates
 
 - Run `darkscan update` with a native ClamAV build and a configured `freshclam` executable. It uses FreshClam's configured sources and the writable `clamav.database_path`, then loads the database to verify it. Run `darkscan daemon update` to reload installed definitions in a running daemon. Scheduled mirror downloads remain separate.

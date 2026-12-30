@@ -34,6 +34,7 @@ type ScanReport struct {
 
 // ScanSummary provides aggregate statistics
 type ScanSummary struct {
+	ReusedBuiltin   int    `json:"reused_builtin"`
 	CompletedFiles  int    `json:"completed_files"`
 	Incomplete      bool   `json:"incomplete"`
 	TotalFiles      int    `xml:"TotalFiles" json:"total_files"`
@@ -47,6 +48,7 @@ type ScanSummary struct {
 
 // ExportScanResult is a serialization-friendly version of ScanResult
 type ExportScanResult struct {
+	Reused      bool           `json:"reused,omitempty" xml:"Reused,omitempty"`
 	SHA256      string         `xml:"SHA256,omitempty" json:"sha256,omitempty"`
 	FilePath    string         `xml:"FilePath" json:"file_path" csv:"FilePath"`
 	Infected    bool           `xml:"Infected" json:"infected" csv:"Infected"`
@@ -73,7 +75,12 @@ func exportReport(report ScanReport, format ExportFormat, outputFile string) err
 	var output *os.File
 	var err error
 	if outputFile != "" && format != FormatText {
-		output, err = os.Create(outputFile)
+		if receiptPath != "" || definitionKey != "" || baseline != "" {
+			// A report must never truncate a receipt or a trust/signing key.
+			output, err = os.OpenFile(outputFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		} else {
+			output, err = os.Create(outputFile)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to create output file: %w", err)
 		}
@@ -115,7 +122,11 @@ func buildReport(results []*scanner.ScanResult, duration time.Duration) ScanRepo
 		st.advisory = st.advisory || len(r.Threats) > 0
 		st.incomplete = st.incomplete || r.Error != nil
 		files[r.FilePath] = st
+		if r.Reused {
+			report.Summary.ReusedBuiltin++
+		}
 		exportResult := ExportScanResult{
+			Reused:      r.Reused,
 			FilePath:    r.FilePath,
 			SHA256:      r.SHA256,
 			Infected:    r.Infected,

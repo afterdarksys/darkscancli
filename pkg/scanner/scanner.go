@@ -20,6 +20,7 @@ import (
 )
 
 type ScanResult struct {
+	Reused     bool   `json:"reused,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
 	FilePath   string
 	Infected   bool
