@@ -103,6 +103,14 @@ func (s *Scanner) snapshot() *Scanner {
 	return &Scanner{engines: append([]Engine(nil), s.engines...), middlewares: append([]Middleware(nil), s.middlewares...), archiveManager: s.archiveManager, passwordCallback: s.passwordCallback, threatIntel: s.threatIntel, limits: s.limits, include: s.include, exclude: s.exclude, FS: s.FS}
 }
 func (s *Scanner) WithVFS(fs vfs.FileSystem) *Scanner { c := s.snapshot(); c.FS = fs; return c }
+func (s *Scanner) EngineNames() []string {
+	var names []string
+	for _, engine := range s.snapshot().engines {
+		names = append(names, engine.Name())
+	}
+	return names
+}
+
 func (s *Scanner) RegisterEngine(e Engine) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

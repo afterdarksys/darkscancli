@@ -307,7 +307,21 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	forceLocal := definitionKey != "" || offline || standalone || cloudHashes || signaturePath != ""
+	if (receiptPath == "") != (signingKey == "") {
+		return fmt.Errorf("use --attest and --signing-key together")
+	}
+	if receiptPath != "" {
+		if !builtinEnabled {
+			return fmt.Errorf("signed receipts require Builtin")
+		}
+		if receiptPath == outputFile {
+			return fmt.Errorf("receipt and report must have different destinations")
+		}
+		if _, err := os.Lstat(receiptPath); !os.IsNotExist(err) {
+			return fmt.Errorf("receipt destination must be new")
+		}
+	}
+	forceLocal := receiptPath != "" || definitionKey != "" || offline || standalone || cloudHashes || signaturePath != ""
 	if !forceLocal && needsLocalScan(cmd, cfg) {
 		if !cfg.Daemon.AutoFallback {
 			return fmt.Errorf("daemon cannot honor these scan options and auto_fallback is disabled; use --standalone to explicitly run locally")
@@ -351,7 +365,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("scan failed via daemon: %w", err)
 		}
 
-		return finishScan(results, time.Since(scanStart), err, directory)
+		return finishScan(results, time.Since(scanStart), err, directory, nil)
 	} else if !forceLocal && !cfg.Daemon.AutoFallback {
 		return fmt.Errorf("daemon not found and auto_fallback is disabled: %v", daemonErr)
 	}
@@ -375,10 +389,22 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if definitionKey != "" && signaturePath != "" {
 		return fmt.Errorf("choose --definitions-key or --signatures")
 	}
+	var doc *receipt
+	if receiptPath != "" {
+		digest, e := binaryDigest()
+		if e != nil {
+			return e
+		}
+		doc = &receipt{Version: rootCmd.Version, BinarySHA256: digest, Target: path, Limits: limits, Recursive: recursive, Offline: offline, IsolateNative: cfg.Scan.IsolateNative, AutoQuarantine: autoQuarantine, IncludeExtensions: cfg.Scan.IncludeExtensions, ExcludeExtensions: cfg.Scan.ExcludeExtensions, FailOn: failOn}
+	}
 	if builtinEnabled {
 		be := builtin.New()
 		if definitionKey != "" {
-			_, be, err = installedDefinitions(definitionKey)
+			var b bundle
+			b, be, err = installedDefinitions(definitionKey)
+			if doc != nil {
+				doc.DefinitionsVersion = b.Version
+			}
 			if err != nil {
 				return err
 			}
@@ -388,6 +414,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return err
 			}
+		}
+		if doc != nil {
+			doc.DefinitionsSHA256 = be.Digest()
 		}
 		s.RegisterEngine(be)
 	} else if signaturePath != "" || definitionKey != "" {
@@ -580,6 +609,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 		defer sandboxEngine.Close()
 	}
 
+	if doc != nil {
+		doc.Engines = s.EngineNames()
+	}
 	ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -602,7 +634,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	}
 
 	if statErr != nil {
-		return finishScan(nil, time.Since(startTime), fmt.Errorf("failed to access path: %w", statErr), nil)
+		return finishScan(nil, time.Since(startTime), fmt.Errorf("failed to access path: %w", statErr), nil, doc)
 	}
 
 	if info.IsDir() {
@@ -655,7 +687,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	return finishScan(results, duration, scanErr, directory)
+	return finishScan(results, duration, scanErr, directory, doc)
 }
 
 func runInit(cmd *cobra.Command, args []string) error {

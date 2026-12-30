@@ -26,11 +26,17 @@ func scanReport(results []*scanner.ScanResult, duration time.Duration, scanErr e
 	return report
 }
 
-func finishScan(results []*scanner.ScanResult, duration time.Duration, scanErr error, directory *scanner.DirectoryStats) error {
+func finishScan(results []*scanner.ScanResult, duration time.Duration, scanErr error, directory *scanner.DirectoryStats, doc *receipt) error {
 	if directory != nil && !directory.WalkComplete && scanErr == nil {
 		scanErr = fmt.Errorf("directory walk incomplete")
 	}
 	report := scanReport(results, duration, scanErr, directory)
+	if doc != nil {
+		doc.Report = report
+		if err := writeReceipt(receiptPath, signingKey, *doc); err != nil {
+			return fmt.Errorf("sign scan receipt: %w", err)
+		}
+	}
 	if outputFormat == "text" {
 		printResults(report)
 	} else if err := exportReport(report, ExportFormat(outputFormat), outputFile); err != nil {

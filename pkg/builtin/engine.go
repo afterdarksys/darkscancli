@@ -79,6 +79,13 @@ func ParseSignatures(data []byte) (*Engine, error) {
 	}
 	return e, nil
 }
+
+// Digest identifies the normalized local hash rules, independent of input order.
+func (e *Engine) Digest() string {
+	data, _ := json.Marshal(e.signatures)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func (e *Engine) MatchHash(hash string) (Signature, bool) { s, ok := e.signatures[hash]; return s, ok }
 func (e *Engine) Name() string                            { return "Builtin" }
 func (e *Engine) Update(context.Context) error            { return nil }
