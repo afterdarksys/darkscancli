@@ -1,5 +1,26 @@
 # DarkScan
 
+## Scan policy and definition updates
+
+- Run `darkscan update` with a native ClamAV build and a configured `freshclam` executable. It uses FreshClam's configured sources and the writable `clamav.database_path`, then loads the database to verify it. Run `darkscan daemon update` to reload installed definitions in a running daemon. Scheduled mirror downloads remain separate.
+- Explicit engine switches, profiles, rules paths, quarantine, progress, custom configuration and extension filters select local execution. If daemon fallback is disabled, pass `--standalone` to explicitly select local scanning. Plain daemon scans use the daemon's engine configuration.
+- Directory scans honor `scan.include_extensions` and `scan.exclude_extensions` case-insensitively with optional leading dots. Exclusions win. For example, `{"scan":{"include_extensions":["pdf","docx"],"exclude_extensions":["docx"]}}` selects PDFs. Filters apply to the last suffix. Explicit files and members of selected archives are still inspected.
+- CAPA capabilities and Viper notes are advisories. They can trigger `--fail-on` thresholds but cannot independently trigger automatic quarantine.
+
+## Directory limits and coverage
+
+```sh
+darkscan scan --offline --clamav=false --max-directory-files 10000 --max-directory-bytes 1073741824 --output json ./downloads
+```
+
+The two flags override `scan.max_directory_files` and `scan.max_directory_bytes`. Zero means unlimited. Explicit limits select local execution. The daemon applies its own configuration to directory requests.
+
+The scanner counts regular files after filtering toward the limits and uses sizes reported during traversal. A file that would exceed either limit stops the walk. Already queued work finishes, the report includes the error and the CLI exits 1. Explicit single files, archive contents and extended attributes remain subject to their separate per-file and expansion limits. These directory limits do not cap process memory, temporary disk space or actual bytes read if a file changes.
+
+Text, JSON and XML report directory activity. In JSON, `directory.regular_files` counts regular files encountered, including filtered files and the first file over budget. `directory.submitted` counts files queued. `directory.walk_complete` describes traversal within the requested scope. A stopped walk cannot count unseen files. System directories skipped internally by the filesystem walker are outside these counts.
+
+Check `Summary.incomplete` for operational failures, including engine and traversal errors. `Summary.completed_files` counts distinct report paths without recorded errors, including archive members and extended attributes. It does not measure detection accuracy. CSV retains its existing columns and records scan-wide failures in a `[scan]` row.
+
 ## Portable offline scanning and DarkAPI detection
 
 Build without native antivirus libraries:
@@ -67,7 +88,7 @@ DarkScan is an open-source, multi-engine malware scanner written in Go. It integ
 
 ### Prerequisites
 
-1. **Go 1.21 or later**
+1. **Go 1.25 or later**
    ```bash
    go version
    ```

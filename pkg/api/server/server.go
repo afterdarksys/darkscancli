@@ -26,21 +26,22 @@ import (
 )
 
 type Server struct {
-	scanner        *scanner.Scanner
-	listenAddr     string
-	unixSocket     string
-	httpServer     *http.Server
-	unixListener   net.Listener
-	tcpListener    net.Listener
-	wg             sync.WaitGroup
-	doneChan       chan struct{}
-	maxUploadBytes int64
-	startTime      time.Time
-	store          *store.Store
-	authToken      string
-	scanRoot       string
-	tlsCert        string
-	tlsKey         string
+	reloadDefinitions func(context.Context) error
+	scanner           *scanner.Scanner
+	listenAddr        string
+	unixSocket        string
+	httpServer        *http.Server
+	unixListener      net.Listener
+	tcpListener       net.Listener
+	wg                sync.WaitGroup
+	doneChan          chan struct{}
+	maxUploadBytes    int64
+	startTime         time.Time
+	store             *store.Store
+	authToken         string
+	scanRoot          string
+	tlsCert           string
+	tlsKey            string
 }
 
 func NewServer(s *scanner.Scanner, listenAddr, unixSocket string, maxUploadMB int) *Server {
@@ -211,10 +212,11 @@ type ScanLocalRequest struct {
 }
 
 type ScanResponse struct {
-	Success  bool                  `json:"success"`
-	Error    string                `json:"error,omitempty"`
-	Duration string                `json:"duration,omitempty"`
-	Results  []*scanner.ScanResult `json:"results,omitempty"`
+	Directory *scanner.DirectoryStats `json:"directory,omitempty"`
+	Success   bool                    `json:"success"`
+	Error     string                  `json:"error,omitempty"`
+	Duration  string                  `json:"duration,omitempty"`
+	Results   []*scanner.ScanResult   `json:"results,omitempty"`
 }
 
 type StatusResponse struct {
@@ -299,6 +301,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// WithDefinitionReload configures the local reload operation before Start.
+func (s *Server) WithDefinitionReload(fn func(context.Context) error) *Server {
+	s.reloadDefinitions = fn
+	return s
+}
+
 func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -307,9 +315,13 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	log.Println("Manual update triggered via API")
 
-	// Trigger engine updates
-	ctx := r.Context()
-	if err := s.scanner.UpdateEngines(ctx); err != nil {
+	if s.reloadDefinitions == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(UpdateResponse{Error: "ClamAV is disabled or unavailable"})
+		return
+	}
+	if err := s.reloadDefinitions(r.Context()); err != nil {
 		resp := UpdateResponse{
 			Success: false,
 			Error:   fmt.Sprintf("Update failed: %v", err),
@@ -322,7 +334,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	resp := UpdateResponse{
 		Success: true,
-		Message: "Engines updated successfully",
+		Message: "ClamAV definitions reloaded from disk",
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -443,7 +455,20 @@ func (s *Server) handleScanLocal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if info.IsDir() {
-		results, err = scanClient.ScanDirectory(ctx, req.Path, req.Recursive)
+		var stats scanner.DirectoryStats
+		results, stats, err = scanClient.ScanDirectoryWithStats(ctx, req.Path, req.Recursive)
+		response := ScanResponse{Success: err == nil, Results: results, Directory: &stats, Duration: time.Since(start).String()}
+		if err != nil {
+			response.Error = err.Error()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		if e := json.NewEncoder(w).Encode(response); e != nil {
+			log.Printf("Failed to encode response: %v", e)
+		}
+		return
 	} else {
 		results, err = scanClient.ScanFile(ctx, req.Path)
 	}

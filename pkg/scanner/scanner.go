@@ -13,6 +13,7 @@ import (
 	"github.com/afterdarksys/darkscan/pkg/worker"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -57,9 +58,14 @@ type Limits struct {
 	MaxArchiveFiles int
 	MaxArchiveDepth int
 	Workers         int
+	// Zero disables the respective directory admission limit.
+	MaxDirectoryFiles int64
+	MaxDirectoryBytes int64
 }
 
-func DefaultLimits() Limits { return Limits{100 << 20, 500 << 20, 10000, 5, 4} }
+func DefaultLimits() Limits {
+	return Limits{MaxFileBytes: 100 << 20, MaxArchiveBytes: 500 << 20, MaxArchiveFiles: 10000, MaxArchiveDepth: 5, Workers: 4}
+}
 
 type Scanner struct {
 	engines          []Engine
@@ -69,6 +75,7 @@ type Scanner struct {
 	passwordCallback func(string) (string, error)
 	threatIntel      ThreatIntelFunc
 	limits           Limits
+	include, exclude map[string]bool
 	FS               vfs.FileSystem
 }
 
@@ -81,7 +88,7 @@ func New() *Scanner {
 
 // Configure before starting scans. In-flight scans use immutable snapshots.
 func (s *Scanner) SetLimits(l Limits) error {
-	if l.MaxFileBytes < 1 || l.MaxFileBytes > 1<<40 || l.MaxArchiveBytes < 1 || l.MaxArchiveBytes > 1<<40 || l.MaxArchiveFiles < 1 || l.MaxArchiveDepth < 0 || l.MaxArchiveDepth > 100 || l.Workers < 1 || l.Workers > 128 {
+	if l.MaxDirectoryFiles < 0 || l.MaxDirectoryBytes < 0 || l.MaxFileBytes < 1 || l.MaxFileBytes > 1<<40 || l.MaxArchiveBytes < 1 || l.MaxArchiveBytes > 1<<40 || l.MaxArchiveFiles < 1 || l.MaxArchiveDepth < 0 || l.MaxArchiveDepth > 100 || l.Workers < 1 || l.Workers > 128 {
 		return fmt.Errorf("invalid scan limits")
 	}
 	s.mu.Lock()
@@ -93,7 +100,7 @@ func (s *Scanner) SetVFS(fs vfs.FileSystem) { s.mu.Lock(); defer s.mu.Unlock(); 
 func (s *Scanner) snapshot() *Scanner {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return &Scanner{engines: append([]Engine(nil), s.engines...), middlewares: append([]Middleware(nil), s.middlewares...), archiveManager: s.archiveManager, passwordCallback: s.passwordCallback, threatIntel: s.threatIntel, limits: s.limits, FS: s.FS}
+	return &Scanner{engines: append([]Engine(nil), s.engines...), middlewares: append([]Middleware(nil), s.middlewares...), archiveManager: s.archiveManager, passwordCallback: s.passwordCallback, threatIntel: s.threatIntel, limits: s.limits, include: s.include, exclude: s.exclude, FS: s.FS}
 }
 func (s *Scanner) WithVFS(fs vfs.FileSystem) *Scanner { c := s.snapshot(); c.FS = fs; return c }
 func (s *Scanner) RegisterEngine(e Engine) {
@@ -233,10 +240,14 @@ func (s *Scanner) scanTarget(ctx context.Context, path string) ([]*ScanResult, e
 	// Extended attributes are separate streams; they receive the same file-size limit.
 	if err == nil {
 		var attrs []string
+		var listErr error
 		if s.FS != nil {
-			attrs, _ = s.FS.ListXattrs(path)
+			attrs, listErr = s.FS.ListXattrs(path)
 		} else {
-			attrs, _ = fsutil.ListXattrs(path)
+			attrs, listErr = fsutil.ListXattrs(path)
+		}
+		if listErr != nil {
+			results = append(results, errorResult(path, "Scanner", fmt.Errorf("list extended attributes: %w", listErr)))
 		}
 		for _, attr := range attrs {
 			if err := ctx.Err(); err != nil {
@@ -367,9 +378,16 @@ func (s *Scanner) ScanReader(ctx context.Context, r io.Reader, name string) ([]*
 	return s.scanLocal(ctx, tmp, name, 0, &treeBudget{s.limits.MaxArchiveBytes, s.limits.MaxArchiveFiles})
 }
 func (s *Scanner) ScanDirectory(ctx context.Context, path string, recursive bool) ([]*ScanResult, error) {
+	results, _, err := s.ScanDirectoryWithStats(ctx, path, recursive)
+	return results, err
+}
+
+// ScanDirectoryWithStats drains admitted work even if traversal hits a limit.
+func (s *Scanner) ScanDirectoryWithStats(ctx context.Context, path string, recursive bool) ([]*ScanResult, DirectoryStats, error) {
+	var stats DirectoryStats
 	s = s.snapshot()
 	if len(s.engines) == 0 {
-		return nil, fmt.Errorf("no scan engines registered")
+		return nil, stats, fmt.Errorf("no scan engines registered")
 	}
 	pool := worker.NewPool(s.limits.Workers, func(ctx context.Context, p string) (interface{}, error) { return s.scanTarget(ctx, p) })
 	pool.Start(ctx)
@@ -384,14 +402,36 @@ func (s *Scanner) ScanDirectory(ctx context.Context, path string, recursive bool
 			}
 			if info.IsDir() {
 				if !recursive && p != path {
+					stats.PrunedDirectories++
 					return filepath.SkipDir
 				}
 				return nil
 			}
 			if !info.Mode().IsRegular() {
+				stats.NonRegular++
 				return nil
 			}
-			return pool.SubmitContext(ctx, worker.Job{Path: p})
+			stats.RegularFiles++
+			if !s.accepts(p) {
+				stats.Filtered++
+				return nil
+			}
+			if max := s.limits.MaxDirectoryFiles; max > 0 && stats.Submitted >= max {
+				return fmt.Errorf("directory file limit (%d) reached before %s", max, p)
+			}
+			size := info.Size()
+			if size < 0 || size > math.MaxInt64-stats.SubmittedBytes {
+				return fmt.Errorf("invalid directory entry size for %s", p)
+			}
+			if max := s.limits.MaxDirectoryBytes; max > 0 && size > max-stats.SubmittedBytes {
+				return fmt.Errorf("directory byte limit (%d) exceeded at %s", max, p)
+			}
+			if err := pool.SubmitContext(ctx, worker.Job{Path: p}); err != nil {
+				return err
+			}
+			stats.Submitted++
+			stats.SubmittedBytes += size
+			return nil
 		}
 		var err error
 		if s.FS != nil {
@@ -415,10 +455,14 @@ func (s *Scanner) ScanDirectory(ctx context.Context, path string, recursive bool
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return results, err
+	stats.WalkComplete = err == nil
+	return results, stats, err
 }
 func (s *Scanner) UpdateEngines(ctx context.Context) error {
 	s = s.snapshot()
+	if len(s.engines) == 0 {
+		return fmt.Errorf("no scan engines registered")
+	}
 	for _, e := range s.engines {
 		if err := e.Update(ctx); err != nil {
 			return fmt.Errorf("%s: %w", e.Name(), err)

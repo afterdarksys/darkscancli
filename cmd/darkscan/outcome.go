@@ -14,13 +14,26 @@ type scanOutcomeError struct {
 }
 
 func (e *scanOutcomeError) Error() string { return e.message }
-func finishScan(results []*scanner.ScanResult, duration time.Duration, scanErr error) error {
+func scanReport(results []*scanner.ScanResult, duration time.Duration, scanErr error, directory *scanner.DirectoryStats) ScanReport {
+	report := buildReport(results, duration)
+	report.Directory = directory
 	if scanErr != nil {
-		results = append(results, &scanner.ScanResult{FilePath: "[scan]", ScanEngine: "Scanner", Error: scanErr})
+		// Operational failures are evidence, but do not represent additional files.
+		report.Results = append(report.Results, ExportScanResult{FilePath: "[scan]", ScanEngine: "Scanner", Error: scanErr.Error()})
+		report.Summary.Errors++
+		report.Summary.Incomplete = true
 	}
+	return report
+}
+
+func finishScan(results []*scanner.ScanResult, duration time.Duration, scanErr error, directory *scanner.DirectoryStats) error {
+	if directory != nil && !directory.WalkComplete && scanErr == nil {
+		scanErr = fmt.Errorf("directory walk incomplete")
+	}
+	report := scanReport(results, duration, scanErr, directory)
 	if outputFormat == "text" {
-		printResults(results, duration)
-	} else if err := ExportResults(results, ExportFormat(outputFormat), outputFile, duration); err != nil {
+		printResults(report)
+	} else if err := exportReport(report, ExportFormat(outputFormat), outputFile); err != nil {
 		return err
 	}
 	if scanErr != nil {

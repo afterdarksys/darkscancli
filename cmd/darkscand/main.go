@@ -103,6 +103,18 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Initialize the engine once
 	s := scanner.New()
+	s.SetExtensionFilters(cfg.Scan.IncludeExtensions, cfg.Scan.ExcludeExtensions)
+	limits := scanner.DefaultLimits()
+	limits.Workers = cfg.Scan.Threads
+	limits.MaxDirectoryFiles = cfg.Scan.MaxDirectoryFiles
+	limits.MaxDirectoryBytes = cfg.Scan.MaxDirectoryBytes
+	if cfg.Scan.MaxFileSize > 0 {
+		limits.MaxFileBytes = cfg.Scan.MaxFileSize
+	}
+	if err := s.SetLimits(limits); err != nil {
+		return err
+	}
+	var reload func(context.Context) error
 	s.RegisterEngine(builtin.New())
 
 	// Document
@@ -115,12 +127,13 @@ func runServer(cmd *cobra.Command, args []string) error {
 		clamavEngine, err := clamav.New(cfg.ClamAV.DatabasePath)
 		if err == nil {
 			s.RegisterEngine(clamavEngine)
+			reload = clamavEngine.Update
 			defer clamavEngine.Close()
 
 			// Background Updater Ticker
 			if cfg.ClamAV.AutoUpdate && cfg.ClamAV.MirrorURL != "" {
 				interval, err := time.ParseDuration(cfg.ClamAV.UpdateInterval)
-				if err != nil || interval == 0 {
+				if err != nil || interval <= 0 {
 					interval = 4 * time.Hour
 				}
 
@@ -132,6 +145,8 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 					for {
 						select {
+						case <-ctx.Done():
+							return
 						case <-ticker.C:
 							log.Println("Checking for ClamAV definition updates from mirror...")
 							err := clamav.UpdateFromMirror(cfg.ClamAV.MirrorURL, cfg.ClamAV.DatabasePath)
@@ -139,7 +154,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 								log.Printf("Mirror update failed: %v", err)
 							} else {
 								log.Println("Database updated on disk, triggering engine hot-reload...")
-								if reloadErr := s.UpdateEngines(ctx); reloadErr != nil {
+								if reloadErr := clamavEngine.Update(ctx); reloadErr != nil {
 									log.Printf("Hot-reload error: %v", reloadErr)
 								} else {
 									log.Println("Engines successfully hot-reloaded with new definitions.")
@@ -193,7 +208,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	// Start server
 	srv := server.NewServer(s, listenAddr, unixSocket, cfg.Daemon.MaxUploadSizeMB).
 		WithAuthToken(cfg.Daemon.DaemonToken).
-		WithScanRoot(scanRoot)
+		WithScanRoot(scanRoot).WithDefinitionReload(reload)
 	if listenAddr != "" {
 		srv = srv.WithTLS(tlsCert, tlsKey)
 	}

@@ -38,31 +38,32 @@ import (
 )
 
 var (
-	offline          bool
-	standalone       bool
-	cloudHashes      bool
-	builtinEnabled   bool
-	signaturePath    string
-	failOn           string
-	cloudMaxRequests int
-	configPath       string
-	licensePath      string
-	outputFormat     string
-	outputFile       string
-	scanProfile      string
-	verbose          bool
-	recursive        bool
-	enableClamAV     bool
-	enableYARA       bool
-	enableCAPA       bool
-	enableViper      bool
-	enableDocument   bool
-	enableHeuristics bool
-	enableSandbox    bool
-	autoQuarantine   bool
-	yaraRulesPath    string
-	capaRulesPath    string
-	progressMode     bool
+	offline                              bool
+	standalone                           bool
+	maxDirectoryFiles, maxDirectoryBytes int64
+	cloudHashes                          bool
+	builtinEnabled                       bool
+	signaturePath                        string
+	failOn                               string
+	cloudMaxRequests                     int
+	configPath                           string
+	licensePath                          string
+	outputFormat                         string
+	outputFile                           string
+	scanProfile                          string
+	verbose                              bool
+	recursive                            bool
+	enableClamAV                         bool
+	enableYARA                           bool
+	enableCAPA                           bool
+	enableViper                          bool
+	enableDocument                       bool
+	enableHeuristics                     bool
+	enableSandbox                        bool
+	autoQuarantine                       bool
+	yaraRulesPath                        string
+	capaRulesPath                        string
+	progressMode                         bool
 )
 
 var rootCmd = &cobra.Command{
@@ -90,7 +91,7 @@ var initCmd = &cobra.Command{
 
 var updateCmd = &cobra.Command{
 	Use:   "update",
-	Short: "Update scan engine definitions",
+	Short: "Refresh ClamAV definitions using FreshClam",
 	RunE:  runUpdate,
 }
 
@@ -115,8 +116,8 @@ var daemonStatusCmd = &cobra.Command{
 
 var daemonUpdateCmd = &cobra.Command{
 	Use:   "update",
-	Short: "Update daemon engines",
-	Long:  "Trigger manual update of scanning engines in the DarkScan daemon",
+	Short: "Reload daemon ClamAV definitions from disk",
+	Long:  "Reload installed ClamAV definitions in the running daemon without downloading files",
 	RunE:  runDaemonUpdate,
 }
 
@@ -130,6 +131,8 @@ func init() {
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 
 	scanCmd.Flags().BoolVar(&offline, "offline", false, "Run locally with no daemon, cloud, or remote VFS access")
+	scanCmd.Flags().Int64Var(&maxDirectoryFiles, "max-directory-files", 0, "Maximum files admitted per directory tree (0 unlimited)")
+	scanCmd.Flags().Int64Var(&maxDirectoryBytes, "max-directory-bytes", 0, "Maximum input bytes admitted per directory tree (0 unlimited)")
 	scanCmd.Flags().BoolVar(&standalone, "standalone", false, "Run engines in this process, bypassing the daemon")
 	scanCmd.Flags().BoolVar(&builtinEnabled, "builtin", true, "Enable portable offline signatures and advisory checks")
 	scanCmd.Flags().StringVar(&signaturePath, "signatures", "", "Local SHA-256 signature JSON file (implies standalone)")
@@ -266,6 +269,26 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
+	if cmd.Flags().Changed("max-directory-files") {
+		cfg.Scan.MaxDirectoryFiles = maxDirectoryFiles
+	}
+	if cmd.Flags().Changed("max-directory-bytes") {
+		cfg.Scan.MaxDirectoryBytes = maxDirectoryBytes
+	}
+	if scanProfile == "" {
+		if !cmd.Flags().Changed("recursive") {
+			recursive = cfg.Scan.Recursive
+		}
+		if !cmd.Flags().Changed("yara") {
+			enableYARA = cfg.YARA.Enabled
+		}
+		if !cmd.Flags().Changed("capa") {
+			enableCAPA = cfg.CAPA.Enabled
+		}
+		if !cmd.Flags().Changed("viper") {
+			enableViper = cfg.Viper.Enabled
+		}
+	}
 	if offline {
 		cfg.DarkAPI.Enabled = false
 		cfg.FileHashes.Enabled = false
@@ -277,6 +300,13 @@ func runScan(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	forceLocal := offline || standalone || cloudHashes || signaturePath != ""
+	if !forceLocal && needsLocalScan(cmd, cfg) {
+		if !cfg.Daemon.AutoFallback {
+			return fmt.Errorf("daemon cannot honor these scan options and auto_fallback is disabled; use --standalone to explicitly run locally")
+		}
+		fmt.Fprintln(os.Stderr, "Running locally to honor scan options unsupported by the daemon")
+		forceLocal = true
+	}
 
 	// Try Daemon Connection
 	daemonURL := ""
@@ -308,12 +338,12 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 		// If it's a remote URL like S3, might want to stream it, but for MVP we send Path
 		// A fully robust implementation would parse s3:// and stream the bytes, or rely on daemon to mount it
-		results, err := dsClient.ScanLocal(path, recursive)
-		if err != nil {
+		results, directory, err := dsClient.ScanLocalWithStats(path, recursive)
+		if err != nil && directory == nil {
 			return fmt.Errorf("scan failed via daemon: %w", err)
 		}
 
-		return finishScan(results, time.Since(scanStart), nil)
+		return finishScan(results, time.Since(scanStart), err, directory)
 	} else if !forceLocal && !cfg.Daemon.AutoFallback {
 		return fmt.Errorf("daemon not found and auto_fallback is disabled: %v", daemonErr)
 	}
@@ -323,8 +353,11 @@ func runScan(cmd *cobra.Command, args []string) error {
 	}
 
 	s := scanner.New()
+	s.SetExtensionFilters(cfg.Scan.IncludeExtensions, cfg.Scan.ExcludeExtensions)
 	limits := scanner.DefaultLimits()
 	limits.Workers = cfg.Scan.Threads
+	limits.MaxDirectoryFiles = cfg.Scan.MaxDirectoryFiles
+	limits.MaxDirectoryBytes = cfg.Scan.MaxDirectoryBytes
 	if cfg.Scan.MaxFileSize > 0 {
 		limits.MaxFileBytes = cfg.Scan.MaxFileSize
 	}
@@ -436,13 +469,14 @@ func runScan(cmd *cobra.Command, args []string) error {
 		defer docEngine.Close()
 	}
 
-	if enableClamAV && (cfg.ClamAV.Enabled || cmd.Flags().Changed("clamav")) {
+	requireClamAV := cmd.Flags().Changed("clamav") || scanProfile != ""
+	if enableClamAV && (cfg.ClamAV.Enabled || requireClamAV) {
 		if verbose {
 			fmt.Fprintln(os.Stderr, "Initializing ClamAV engine...")
 		}
 		clamavEngine, err := clamav.New(cfg.ClamAV.DatabasePath)
 		if err != nil {
-			if cmd.Flags().Changed("clamav") {
+			if requireClamAV {
 				return fmt.Errorf("ClamAV requested but unavailable: %w", err)
 			}
 			fmt.Fprintf(os.Stderr, "Warning: Failed to initialize ClamAV: %v\n", err)
@@ -517,7 +551,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if enableSandbox && !sandbox.Available() && cmd.Flags().Changed("sandbox") {
 		return fmt.Errorf("sandbox requested but unavailable in this build")
 	}
-	if enableSandbox && cfg.Sandbox.Enabled && sandbox.Available() {
+	if enableSandbox && (cfg.Sandbox.Enabled || cmd.Flags().Changed("sandbox")) && sandbox.Available() {
 		if verbose {
 			fmt.Fprintln(os.Stderr, "Initializing Unicorn Sandbox engine...")
 		}
@@ -537,6 +571,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 	startTime := time.Now()
 	var results []*scanner.ScanResult
+	var directory *scanner.DirectoryStats
 
 	var info os.FileInfo
 	var statErr error
@@ -547,14 +582,16 @@ func runScan(cmd *cobra.Command, args []string) error {
 	}
 
 	if statErr != nil {
-		return fmt.Errorf("failed to access path: %w", statErr)
+		return finishScan(nil, time.Since(startTime), fmt.Errorf("failed to access path: %w", statErr), nil)
 	}
 
 	if info.IsDir() {
 		if verbose {
 			fmt.Fprintf(os.Stderr, "Scanning directory: %s (recursive: %v)\n", path, recursive)
 		}
-		results, err = s.ScanDirectory(ctx, path, recursive)
+		var stats scanner.DirectoryStats
+		results, stats, err = s.ScanDirectoryWithStats(ctx, path, recursive)
+		directory = &stats
 	} else {
 		if verbose {
 			fmt.Fprintf(os.Stderr, "Scanning file: %s\n", path)
@@ -598,7 +635,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	return finishScan(results, duration, scanErr)
+	return finishScan(results, duration, scanErr, directory)
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
@@ -624,33 +661,38 @@ func runInit(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// The daemon request carries only path and recursion. Keep output and
+// threshold flags client-side, but never silently discard engine settings.
+func needsLocalScan(cmd *cobra.Command, cfg *config.Config) bool {
+	if cfg.Scan.MaxDirectoryFiles > 0 || cfg.Scan.MaxDirectoryBytes > 0 || cfg.Viper.Enabled || len(cfg.Scan.IncludeExtensions)+len(cfg.Scan.ExcludeExtensions) > 0 {
+		return true
+	}
+	for _, flag := range []string{"max-directory-files", "max-directory-bytes", "config", "profile", "builtin", "clamav", "yara", "capa", "viper", "document", "heuristics", "sandbox", "quarantine", "yara-rules", "capa-rules", "progress"} {
+		if cmd.Flags().Changed(flag) {
+			return true
+		}
+	}
+	return false
+}
+
 func runUpdate(cmd *cobra.Command, args []string) error {
 	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	s := scanner.New()
-
-	if cfg.ClamAV.Enabled {
-		clamavEngine, err := clamav.New(cfg.ClamAV.DatabasePath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: Failed to initialize ClamAV: %v\n", err)
-		} else {
-			s.RegisterEngine(clamavEngine)
-			defer clamavEngine.Close()
-		}
+	if !cfg.ClamAV.Enabled {
+		return fmt.Errorf("ClamAV disabled in configuration")
 	}
-
-	fmt.Println("Updating scan engine definitions...")
-
-	ctx := context.Background()
-	if err := s.UpdateEngines(ctx); err != nil {
-		return fmt.Errorf("update failed: %w", err)
+	if err := clamav.RefreshDefinitions(cmd.Context(), cfg.ClamAV.DatabasePath, os.Stderr); err != nil {
+		return err
 	}
-
-	fmt.Println("Update completed successfully")
-
+	engine, err := clamav.New(cfg.ClamAV.DatabasePath)
+	if err != nil {
+		return fmt.Errorf("load refreshed definitions: %w", err)
+	}
+	defer engine.Close()
+	fmt.Println("ClamAV definitions refreshed and loaded successfully")
 	return nil
 }
 
@@ -717,45 +759,22 @@ type JSONScanOutput struct {
 	Results []JSONFileResult `json:"results"`
 }
 
-func printResults(results []*scanner.ScanResult, duration time.Duration) {
-	// Handle export formats
-	format := ExportFormat(outputFormat)
-	if format == FormatJSON || format == FormatCSV || format == FormatXML {
-		if err := ExportResults(results, format, outputFile, duration); err != nil {
-			fmt.Fprintf(os.Stderr, "Export error: %v\n", err)
+func printResults(report ScanReport) {
+	threatsByFile := make(map[string][]ExportThreat)
+	for _, result := range report.Results {
+		if result.Error != "" {
+			fmt.Fprintf(os.Stderr, "%s [%s]: %s\n", result.FilePath, result.ScanEngine, result.Error)
 		}
-		return
-	}
-
-	infected := 0
-	clean := 0
-	errors := 0
-
-	threatsByFile := make(map[string][]scanner.Threat)
-
-	for _, result := range results {
-		if result == nil {
-			continue
-		}
-		if result.Error != nil {
-			errors++
-			fmt.Fprintf(os.Stderr, "%s [%s]: %v\n", result.FilePath, result.ScanEngine, result.Error)
-		}
-
 		if len(result.Threats) > 0 {
-			infected++
 			threatsByFile[result.FilePath] = append(threatsByFile[result.FilePath], result.Threats...)
-		} else {
-			clean++
 		}
 	}
-
 	fmt.Println(strings.Repeat("=", 70))
 	fmt.Println("SCAN RESULTS")
 	fmt.Println(strings.Repeat("=", 70))
 
 	if len(threatsByFile) > 0 {
-		fmt.Println("\nTHREATS DETECTED:")
+		fmt.Println("\nFINDINGS (DETECTIONS AND ADVISORIES):")
 		for filePath, threats := range threatsByFile {
 			fmt.Printf("\n[!] %s\n", filePath)
 			for _, threat := range threats {
@@ -770,17 +789,20 @@ func printResults(results []*scanner.ScanResult, duration time.Duration) {
 	fmt.Println("\n" + strings.Repeat("-", 70))
 	fmt.Println("SUMMARY")
 	fmt.Println(strings.Repeat("-", 70))
-	summary := buildReport(results, duration).Summary
-	infected = summary.InfectedFiles
-	clean = summary.CleanFiles
-	errors = summary.Errors
-	fmt.Printf("Files scanned:   %d\n", summary.TotalFiles)
-	fmt.Printf("Threats found:   %d\n", infected)
-	fmt.Printf("No findings:     %d\n", clean)
+	summary := report.Summary
+	if d := report.Directory; d != nil {
+		fmt.Printf("Regular files seen: %d  Queued: %d (%d bytes)  Filtered: %d\n", d.RegularFiles, d.Submitted, d.SubmittedBytes, d.Filtered)
+		fmt.Printf("Non-regular entries: %d  Subdirectories pruned: %d  Walk complete: %t\n", d.NonRegular, d.PrunedDirectories, d.WalkComplete)
+	}
+	fmt.Printf("Report paths:    %d\n", summary.TotalFiles)
+	fmt.Printf("Completed paths: %d\n", summary.CompletedFiles)
+	fmt.Printf("Scan incomplete: %t\n", summary.Incomplete)
+	fmt.Printf("Threats found:   %d\n", summary.InfectedFiles)
+	fmt.Printf("No findings:     %d\n", summary.CleanFiles)
 	fmt.Printf("Advisory files:  %d\n", summary.AdvisoryFiles)
-	fmt.Printf("Incomplete:      %d\n", summary.IncompleteFiles)
-	fmt.Printf("Errors:          %d\n", errors)
-	fmt.Printf("Scan duration:   %s\n", duration.Round(time.Millisecond))
+	fmt.Printf("Incomplete paths: %d\n", summary.IncompleteFiles)
+	fmt.Printf("Errors:          %d\n", summary.Errors)
+	fmt.Printf("Scan duration:   %s\n", report.ScanDuration)
 	fmt.Println(strings.Repeat("=", 70))
 }
 
@@ -910,6 +932,6 @@ func runDaemonUpdate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("update failed: %w", err)
 	}
 
-	fmt.Println("Engines updated successfully")
+	fmt.Println("Daemon ClamAV definitions reloaded from disk")
 	return nil
 }

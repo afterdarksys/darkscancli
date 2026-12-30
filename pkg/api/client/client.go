@@ -137,6 +137,11 @@ func checkHealthWithClient(httpClient *http.Client, url string) bool {
 
 // ScanLocal asks the daemon to scan a file path local to the daemon's machine
 func (c *Client) ScanLocal(path string, recursive bool) ([]*scanner.ScanResult, error) {
+	results, _, err := c.ScanLocalWithStats(path, recursive)
+	return results, err
+}
+
+func (c *Client) ScanLocalWithStats(path string, recursive bool) ([]*scanner.ScanResult, *scanner.DirectoryStats, error) {
 	reqBody := server.ScanLocalRequest{
 		Path:      path,
 		Recursive: recursive,
@@ -144,12 +149,12 @@ func (c *Client) ScanLocal(path string, recursive bool) ([]*scanner.ScanResult, 
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	resp, err := c.httpClient.Post(c.baseURL+"/scan/local", "application/json", bytes.NewBuffer(payload))
 	if err != nil {
-		return nil, fmt.Errorf("daemon connection error: %w", err)
+		return nil, nil, fmt.Errorf("daemon connection error: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -170,30 +175,34 @@ func (c *Client) ScanStream(path string) ([]*scanner.ScanResult, error) {
 	}
 	defer resp.Body.Close()
 
-	return c.parseResponse(resp)
+	results, _, err := c.parseResponse(resp)
+	return results, err
 }
 
-func (c *Client) parseResponse(resp *http.Response) ([]*scanner.ScanResult, error) {
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("daemon returned HTTP %d", resp.StatusCode)
+func (c *Client) parseResponse(resp *http.Response) ([]*scanner.ScanResult, *scanner.DirectoryStats, error) {
+	if resp.StatusCode != http.StatusInternalServerError && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		return nil, nil, fmt.Errorf("daemon returned HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > 16<<20 {
-		return nil, fmt.Errorf("daemon response exceeds 16 MiB")
+		return nil, nil, fmt.Errorf("daemon response exceeds 16 MiB")
 	}
 	var scanResp server.ScanResponse
 	if err := json.Unmarshal(data, &scanResp); err != nil {
-		return nil, fmt.Errorf("failed to decode daemon response: %w", err)
+		return nil, nil, fmt.Errorf("failed to decode daemon response: %w", err)
 	}
 
+	if resp.StatusCode == http.StatusInternalServerError && scanResp.Success {
+		return nil, nil, fmt.Errorf("daemon returned HTTP 500")
+	}
 	if !scanResp.Success {
-		return nil, fmt.Errorf("daemon returned error: %s", scanResp.Error)
+		return scanResp.Results, scanResp.Directory, fmt.Errorf("daemon returned error: %s", scanResp.Error)
 	}
 
-	return scanResp.Results, nil
+	return scanResp.Results, scanResp.Directory, nil
 }
 
 // GetStatus retrieves the daemon status

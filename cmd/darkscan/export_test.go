@@ -28,3 +28,11 @@ func TestAggregatePreservesDetectionAcrossEngines(t *testing.T) {
 		t.Fatalf("verdict lost: %+v", files)
 	}
 }
+
+func TestPartialWalkIsNotAnExtraFile(t *testing.T) {
+	d := &scanner.DirectoryStats{RegularFiles: 2, Submitted: 1}
+	r := scanReport([]*scanner.ScanResult{{FilePath: "a", Infected: true}}, time.Second, errors.New("limit"), d)
+	if r.Summary.TotalFiles != 1 || r.Summary.CompletedFiles != 1 || !r.Summary.Incomplete || r.Summary.InfectedFiles != 1 || r.Summary.Errors != 1 || len(r.Results) != 2 || r.Directory.WalkComplete {
+		t.Fatalf("%+v", r)
+	}
+}

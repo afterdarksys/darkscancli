@@ -74,7 +74,7 @@ func (e *Engine) Scan(ctx context.Context, path string) (*scanner.ScanResult, er
 	}
 
 	if len(notes) > 0 {
-		result.Infected = true
+		// Contextual evidence alone must never trigger automatic quarantine.
 		for _, note := range notes {
 			result.Threats = append(result.Threats, scanner.Threat{
 				Name:        note.Title,
@@ -123,7 +123,7 @@ func (e *Engine) searchByHash(ctx context.Context, hash string) ([]ViperNote, er
 
 	var notes []ViperNote
 	if err := json.Unmarshal(output, &notes); err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("invalid Viper response: %w",err)
 	}
 
 	return notes, nil

@@ -42,6 +42,8 @@
     "lookup_hash": true
   },
   "scan": {
+    "max_directory_files": 0,
+    "max_directory_bytes": 0,
     "recursive": true,
     "max_file_size": 104857600,
     "exclude_extensions": [],

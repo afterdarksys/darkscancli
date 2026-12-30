@@ -112,7 +112,7 @@ func (e *Engine) Scan(ctx context.Context, path string) (*scanner.ScanResult, er
 	}
 
 	if len(capaOutput.Rules) > 0 {
-		result.Infected = true
+		// Contextual evidence alone must never trigger automatic quarantine.
 
 		for _, rule := range capaOutput.Rules {
 			severity := e.determineSeverity(rule)

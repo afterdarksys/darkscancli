@@ -24,7 +24,8 @@ const (
 
 // ScanReport wraps scan results with summary information
 type ScanReport struct {
-	XMLName      xml.Name `xml:"ScanReport" json:"-"`
+	Directory    *scanner.DirectoryStats `xml:"Directory,omitempty" json:"directory,omitempty"`
+	XMLName      xml.Name                `xml:"ScanReport" json:"-"`
 	Summary      ScanSummary
 	Results      []ExportScanResult
 	GeneratedAt  time.Time
@@ -33,6 +34,8 @@ type ScanReport struct {
 
 // ScanSummary provides aggregate statistics
 type ScanSummary struct {
+	CompletedFiles  int    `json:"completed_files"`
+	Incomplete      bool   `json:"incomplete"`
 	TotalFiles      int    `xml:"TotalFiles" json:"total_files"`
 	InfectedFiles   int    `xml:"InfectedFiles" json:"infected_files"`
 	AdvisoryFiles   int    `xml:"AdvisoryFiles" json:"advisory_files"`
@@ -63,7 +66,9 @@ type ExportThreat struct {
 
 // ExportResults exports scan results to the specified format
 func ExportResults(results []*scanner.ScanResult, format ExportFormat, outputFile string, duration time.Duration) error {
-	report := buildReport(results, duration)
+	return exportReport(buildReport(results, duration), format, outputFile)
+}
+func exportReport(report ScanReport, format ExportFormat, outputFile string) error {
 
 	var output *os.File
 	var err error
@@ -149,6 +154,8 @@ func buildReport(results []*scanner.ScanResult, duration time.Duration) ScanRepo
 		}
 	}
 	report.Summary.TotalFiles = len(files)
+	report.Summary.CompletedFiles = len(files) - report.Summary.IncompleteFiles
+	report.Summary.Incomplete = report.Summary.Errors > 0
 
 	report.Summary.ScanDuration = duration.String()
 

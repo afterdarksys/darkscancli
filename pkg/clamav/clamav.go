@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/afterdarksys/darkscan/pkg/scanner"
@@ -81,6 +80,8 @@ func (e *Engine) Name() string {
 }
 
 func (e *Engine) Scan(ctx context.Context, path string) (*scanner.ScanResult, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if !e.initialized {
 		return nil, fmt.Errorf("engine not initialized")
 	}
@@ -94,9 +95,7 @@ func (e *Engine) Scan(ctx context.Context, path string) (*scanner.ScanResult, er
 	pathC := C.CString(path)
 	defer C.free(unsafe.Pointer(pathC))
 
-	e.mu.RLock()
 	eng := e.engine
-	e.mu.RUnlock()
 
 	var virname *C.char
 	var scanned C.ulong
@@ -158,24 +157,23 @@ func (e *Engine) Update(ctx context.Context) error {
 	}
 
 	e.mu.Lock()
-	oldEngine := e.engine
-	e.engine = newEngine
-	e.mu.Unlock()
-
-	// Defer freeing the old engine until active scans are likely finished
-	// Using a conservative 10-minute grace period to prevent crashes from long-running scans
-	// TODO: Implement proper reference counting for production use
-	go func() {
-		time.Sleep(10 * time.Minute)
-		if oldEngine != nil {
-			C.cl_engine_free(oldEngine)
+	defer e.mu.Unlock()
+	if !e.initialized || ctx.Err() != nil {
+		C.cl_engine_free(newEngine)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-	}()
-
+		return fmt.Errorf("ClamAV engine closed")
+	}
+	// Scan holds the read lock through conversion of libclamav's verdict.
+	C.cl_engine_free(e.engine)
+	e.engine = newEngine
 	return nil
 }
 
 func (e *Engine) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.engine != nil {
 		C.cl_engine_free(e.engine)
 		e.engine = nil

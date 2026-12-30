@@ -85,6 +85,8 @@ type FileHashesConfig struct {
 }
 
 type ScanConfig struct {
+	MaxDirectoryFiles int64    `json:"max_directory_files"`
+	MaxDirectoryBytes int64    `json:"max_directory_bytes"`
 	Recursive         bool     `json:"recursive"`
 	MaxFileSize       int64    `json:"max_file_size"`
 	ExcludeExtensions []string `json:"exclude_extensions"`
@@ -313,6 +315,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("FileHashes base URL is required when FileHashes is enabled")
 	}
 
+	if c.Scan.MaxDirectoryBytes < 0 || c.Scan.MaxDirectoryFiles < 0 {
+		return fmt.Errorf("directory limits must be nonnegative")
+	}
 	if c.Scan.Threads < 1 {
 		return fmt.Errorf("scan threads must be at least 1")
 	}
